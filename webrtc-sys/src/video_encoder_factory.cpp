@@ -66,6 +66,10 @@
 #include "jetson/jetson_encoder_factory.h"
 #endif
 
+#if defined(USE_AV2_CODEC)
+#include "av2/av2_codec.h"
+#endif
+
 namespace livekit_ffi {
 
 namespace {
@@ -367,6 +371,11 @@ VideoEncoderFactory::InternalFactory::InternalFactory() {
       factories_,
       VideoEncoderBackend::Hardware,
       CreateAndroidVideoEncoderFactory());
+#endif
+
+#if defined(USE_AV2_CODEC)
+  AddBackendFactory(factories_, VideoEncoderBackend::Software,
+                    CreateAv2EncoderFactory());
 #endif
 
   AddJetsonFactory(factories_);
