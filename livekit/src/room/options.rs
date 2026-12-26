@@ -30,6 +30,9 @@ pub enum VideoCodec {
     VP9,
     AV1,
     H265,
+    /// Experimental: only in builds with SVT-AV2 and dav2d (`LK_AV2_DIR`), and no
+    /// LiveKit server accepts it yet.
+    AV2,
 }
 
 impl VideoCodec {
@@ -40,6 +43,7 @@ impl VideoCodec {
             VideoCodec::VP9 => "vp9",
             VideoCodec::AV1 => "av1",
             VideoCodec::H265 => "h265",
+            VideoCodec::AV2 => "av2x",
         }
     }
 }
@@ -53,6 +57,7 @@ impl From<VideoCodec> for libwebrtc::video_codec::VideoCodec {
             VideoCodec::VP9 => Self::VP9,
             VideoCodec::AV1 => Self::AV1,
             VideoCodec::H265 => Self::H265,
+            VideoCodec::AV2 => Self::AV2,
         }
     }
 }

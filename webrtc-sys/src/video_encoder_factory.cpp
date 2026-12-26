@@ -461,6 +461,12 @@ std::vector<std::string> VideoEncoderFactory::InternalFactory::BackendCodecs(
       break;
     case VideoEncoderBackend::Software:
       add_formats(Factory().GetSupportedFormats());
+      // Software encoders that are not in WebRTC's own factory (AV2)
+      for (const auto& backend_factory : factories_) {
+        if (backend_factory.backend == VideoEncoderBackend::Software) {
+          add_formats(backend_factory.factory->GetSupportedFormats());
+        }
+      }
       break;
     case VideoEncoderBackend::Auto:
       // Everything a real encoder on this host can produce: the set Create()

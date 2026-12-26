@@ -28,6 +28,8 @@ pub enum VideoCodec {
     H264,
     /// H.265/HEVC video.
     H265,
+    /// Experimental AV2 video, only in builds with `LK_AV2_DIR`.
+    AV2,
 }
 
 impl VideoCodec {
@@ -39,6 +41,7 @@ impl VideoCodec {
             Self::AV1 => "av1",
             Self::H264 => "h264",
             Self::H265 => "h265",
+            Self::AV2 => "av2x",
         }
     }
 }
@@ -61,6 +64,7 @@ impl FromStr for VideoCodec {
             name if name.eq_ignore_ascii_case("h265") || name.eq_ignore_ascii_case("hevc") => {
                 Ok(Self::H265)
             }
+            name if name.eq_ignore_ascii_case("av2x") => Ok(Self::AV2),
             _ => Err(UnsupportedVideoCodec),
         }
     }
