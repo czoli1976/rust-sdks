@@ -31,6 +31,10 @@
 #include "modules/video_coding/codecs/av1/dav1d_decoder.h"  // nogncheck
 #endif
 
+#if defined(USE_AV2_CODEC)
+#include "av2/av2_codec.h"
+#endif
+
 #ifdef WEBRTC_ANDROID
 #include "livekit/android.h"
 #endif
@@ -115,6 +119,10 @@ std::vector<webrtc::SdpVideoFormat> VideoDecoderFactory::GetSupportedFormats()
   formats.push_back(webrtc::SdpVideoFormat(
       webrtc::SdpVideoFormat::AV1Profile0(),
       webrtc::LibaomAv1EncoderSupportedScalabilityModes()));
+
+#if defined(USE_AV2_CODEC)
+  formats.push_back(webrtc::SdpVideoFormat(kAv2CodecName));
+#endif
   return formats;
 }
 
@@ -176,6 +184,12 @@ std::unique_ptr<webrtc::VideoDecoder> VideoDecoderFactory::Create(
 #if defined(RTC_DAV1D_IN_INTERNAL_DECODER_FACTORY)
   if (absl::EqualsIgnoreCase(format.name, webrtc::kAv1CodecName)) {
     return webrtc::CreateDav1dDecoder();
+  }
+#endif
+
+#if defined(USE_AV2_CODEC)
+  if (absl::EqualsIgnoreCase(format.name, kAv2CodecName)) {
+    return CreateAv2Decoder();
   }
 #endif
 

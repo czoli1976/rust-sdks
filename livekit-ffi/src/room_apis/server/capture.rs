@@ -212,6 +212,7 @@ fn recommended_publish_options_to_proto(
         VideoCodec::AV1 => proto::VideoCodec::Av1,
         VideoCodec::VP9 => proto::VideoCodec::Vp9,
         VideoCodec::H265 => proto::VideoCodec::H265,
+        VideoCodec::AV2 => unreachable!("no capture source gives AV2"),
     };
     let video_encoder = match options.video_encoder {
         livekit::options::VideoEncoderBackend::PreEncoded => {

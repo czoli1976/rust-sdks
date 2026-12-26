@@ -127,6 +127,22 @@ fn main() {
 
     println!("cargo:rustc-link-search=native={}", webrtc_lib.to_str().unwrap());
 
+    // Experimental AV2 with SVT-AV2 and dav2d, built only when LK_AV2_DIR
+    // points to a folder with their include/ and lib/.
+    println!("cargo:rerun-if-env-changed=LK_AV2_DIR");
+    if let Ok(av2_dir) = env::var("LK_AV2_DIR") {
+        let av2_dir = PathBuf::from(av2_dir);
+        println!("cargo:rustc-link-search=native={}", av2_dir.join("lib").display());
+        println!("cargo:rustc-link-lib=dylib=svtav2");
+        println!("cargo:rustc-link-lib=dylib=dav2d");
+        builder
+            .include("src")
+            .include(av2_dir.join("include"))
+            .define("USE_AV2_CODEC", None)
+            .file("src/av2/svt_av2_encoder.cpp")
+            .file("src/av2/dav2d_decoder.cpp");
+    }
+
     for (key, value) in webrtc_sys_build::webrtc_defines() {
         let value = value.as_deref();
         builder.define(key.as_str(), value);

@@ -66,6 +66,10 @@
 #include "jetson/jetson_encoder_factory.h"
 #endif
 
+#if defined(USE_AV2_CODEC)
+#include "av2/av2_codec.h"
+#endif
+
 namespace livekit_ffi {
 
 namespace {
@@ -369,6 +373,11 @@ VideoEncoderFactory::InternalFactory::InternalFactory() {
       CreateAndroidVideoEncoderFactory());
 #endif
 
+#if defined(USE_AV2_CODEC)
+  AddBackendFactory(factories_, VideoEncoderBackend::Software,
+                    CreateAv2EncoderFactory());
+#endif
+
   AddJetsonFactory(factories_);
 
   const PreferredHwEncoderConfig preferred_hw_encoder =
@@ -452,6 +461,12 @@ std::vector<std::string> VideoEncoderFactory::InternalFactory::BackendCodecs(
       break;
     case VideoEncoderBackend::Software:
       add_formats(Factory().GetSupportedFormats());
+      // Software encoders that are not in WebRTC's own factory (AV2)
+      for (const auto& backend_factory : factories_) {
+        if (backend_factory.backend == VideoEncoderBackend::Software) {
+          add_formats(backend_factory.factory->GetSupportedFormats());
+        }
+      }
       break;
     case VideoEncoderBackend::Auto:
       // Everything a real encoder on this host can produce: the set Create()
