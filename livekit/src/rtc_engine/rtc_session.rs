@@ -1984,7 +1984,7 @@ impl SessionInner {
                 let participant_sid =
                     participant_sid.or_else(|| user.participant_sid.try_into().ok());
                 let participant_identity =
-                    participant_identity.or_else(|| user.participant_identity.try_into().ok());
+                    data_sender(participant_identity, user.participant_identity);
                 self.emitter.send(SessionEvent::Data {
                     kind,
                     participant_sid,
@@ -3243,6 +3243,12 @@ fn exclude_flexfec_from_receiver(transceiver: &RtpTransceiver) {
     }
 }
 
+/// The sender of a data message: the packet's identity, or the one older servers put
+/// on the user packet. Protobuf gives an empty string for a field that is not set.
+fn data_sender(packet: Option<ParticipantIdentity>, user: String) -> Option<ParticipantIdentity> {
+    packet.into_iter().chain([user.into()]).find(|identity| !identity.as_str().is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use std::{future, sync::Arc, time::Duration};
@@ -3253,9 +3259,22 @@ mod tests {
     };
 
     use super::{
-        cancel_on_close, is_retained_auxiliary_codec, parse_sdp_max_message_size,
+        cancel_on_close, data_sender, is_retained_auxiliary_codec, parse_sdp_max_message_size,
         recovery_decision, uses_negotiated_data_channels, DEFAULT_MAX_MESSAGE_SIZE,
     };
+
+    #[test]
+    fn empty_data_sender_is_missing() {
+        let sender = |packet: Option<&str>, user: &str| {
+            data_sender(packet.map(Into::into), user.into()).map(String::from)
+        };
+        assert_eq!(sender(Some("alice"), "bob").as_deref(), Some("alice"));
+        assert_eq!(sender(Some("alice"), "").as_deref(), Some("alice"));
+        assert_eq!(sender(Some(""), "bob").as_deref(), Some("bob"));
+        assert_eq!(sender(None, "bob").as_deref(), Some("bob"));
+        assert_eq!(sender(Some(""), ""), None);
+        assert_eq!(sender(None, ""), None);
+    }
 
     #[test]
     fn simulcast_senders_do_not_offer_flexfec() {

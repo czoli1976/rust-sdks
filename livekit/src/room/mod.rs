@@ -214,6 +214,9 @@ pub enum RoomEvent {
         topic: Option<String>,
         kind: DataPacketKind,
         participant: Option<RemoteParticipant>,
+        /// The sender as the server names it. Known before `participant`, which a
+        /// server may announce seconds after the first data message.
+        participant_identity: Option<ParticipantIdentity>,
     },
     TranscriptionReceived {
         participant: Option<Participant>,
@@ -2219,6 +2222,7 @@ impl RoomSession {
             topic,
             kind,
             participant,
+            participant_identity,
         });
     }
 
