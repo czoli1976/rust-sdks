@@ -29,6 +29,7 @@
 #include "api/video/video_frame.h"
 #include "api/video_codecs/video_encoder.h"
 #include "av2/av2_codec.h"
+#include "av2/av2_cpu.h"
 #include "modules/video_coding/include/video_codec_interface.h"
 #include "modules/video_coding/include/video_error_codes.h"
 #include "rtc_base/logging.h"
@@ -46,6 +47,63 @@ int EnvInt(const char* name, int fallback) {
   const char* value = std::getenv(name);
   return value && *value ? std::atoi(value) : fallback;
 }
+
+// The rule of LibaomAv1Encoder::NumberOfThreads() in WebRTC, except that 8 cores
+// are enough for 8 threads: with 4, 1080p does not reach 30 fps on such a machine.
+int NumberOfThreads(int width, int height, int number_of_cores) {
+  const int pixels = width * height;
+  if (pixels > 1280 * 720 && number_of_cores >= 8) {
+    return 8;
+  }
+  if (pixels >= 640 * 360 && number_of_cores > 4) {
+    return 4;
+  }
+  if (pixels >= 320 * 180 && number_of_cores > 2) {
+    return 2;
+  }
+  return 1;
+}
+
+// SVT-AV2 takes a level: 2 to 5 give 3, 4, 6 and 8 main threads. Level 1 has no
+// threads of its own, so 3 is the minimum here.
+uint32_t ParallelismLevel(int threads) {
+  return threads <= 3 ? 2 : threads <= 4 ? 3 : threads <= 6 ? 4 : 5;
+}
+
+// The main threads that a level gives, see above.
+int MainThreads(uint32_t level) {
+  return level <= 2 ? 3 : level <= 3 ? 4 : level <= 4 ? 6 : 8;
+}
+
+struct TileLayout {
+  int columns_log2 = 0;
+  int rows_log2 = 0;
+};
+
+// The same rule as set_auto_tiles() in libaom, which WebRTC turns on: one tile
+// per thread, and more columns than rows for a wide picture.
+TileLayout AutoTiles(int width, int height, int threads) {
+  constexpr int kMinTileArea = 128 * 128;
+  constexpr int kMaxTiles = 32;
+  const int tiles =
+      std::min({(width * height + kMinTileArea - 1) / kMinTileArea, kMaxTiles,
+                std::max(threads, 1)});
+  int tiles_log2 = 0;
+  while ((2 << tiles_log2) <= tiles) {
+    ++tiles_log2;
+  }
+  const int longer = (tiles_log2 + 1) / 2;
+  const int shorter = tiles_log2 - longer;
+  return width >= height ? TileLayout{longer, shorter}
+                         : TileLayout{shorter, longer};
+}
+
+std::atomic<int> g_preset{0};
+std::atomic<int> g_threads{0};
+std::atomic<int> g_levels{0};
+
+webrtc::Mutex g_info_mutex;
+LkAv2EncoderInfo g_info{};
 
 class SvtAv2Encoder final : public webrtc::VideoEncoder {
  public:
@@ -71,12 +129,24 @@ class SvtAv2Encoder final : public webrtc::VideoEncoder {
     height_ = codec->height;
     framerate_ = codec->maxFramerate;
     bitrate_bps_ = std::max(codec->startBitrate, 30u) * 1000;
-    // Presets above 9 are for sizes over 360p
-    const int preset = width_ * height_ > 640 * 360 ? 10 : 9;
-    config.enc_mode = static_cast<int8_t>(EnvInt("LK_AV2_PRESET", preset));
-    // At least 2: with 1 the encoder has no threads of its own
-    config.level_of_parallelism = static_cast<uint32_t>(std::max(
-        2, EnvInt("LK_AV2_LP", std::min(settings.number_of_cores, 6))));
+    // Above 360p only the fastest preset holds 30 fps on a laptop (Apple M1 Pro)
+    int preset = g_preset;
+    if (preset == 0) {
+      preset =
+          EnvInt("LK_AV2_PRESET", width_ * height_ > 640 * 360 ? 12 : 9);
+    }
+    config.enc_mode = static_cast<int8_t>(preset);
+    // Threads and tiles follow WebRTC's libaom encoder
+    int threads = g_threads;
+    if (threads == 0) {
+      threads = EnvInt(
+          "LK_AV2_THREADS",
+          NumberOfThreads(width_, height_, settings.number_of_cores));
+    }
+    config.level_of_parallelism = ParallelismLevel(threads);
+    const TileLayout tiles = AutoTiles(width_, height_, threads);
+    config.tile_columns = EnvInt("LK_AV2_TILE_COLS", tiles.columns_log2);
+    config.tile_rows = EnvInt("LK_AV2_TILE_ROWS", tiles.rows_log2);
     config.source_width = width_;
     config.source_height = height_;
     config.frame_rate_numerator = framerate_;
@@ -87,8 +157,17 @@ class SvtAv2Encoder final : public webrtc::VideoEncoder {
     config.target_bit_rate = bitrate_bps_;
     config.intra_period_length = -1;  // key frames only on request
     config.rtc = true;
-    if (svt_av2_enc_set_parameter(encoder_, &config) != SVT_ErrorNone ||
-        svt_av2_enc_init(encoder_) != SVT_ErrorNone) {
+    // Flat structure (L1T1) unless asked otherwise, as WebRTC does with AV1.
+    // Groups of 4 have one large frame each, which makes the receiver's jitter
+    // buffer grow.
+    config.hierarchical_levels = g_levels;
+    SvtErrorType error = svt_av2_enc_set_parameter(encoder_, &config);
+    if (error == SVT_ErrorNone) {
+      av2_encoder_cpu.BeforeStart();
+      error = svt_av2_enc_init(encoder_);
+      av2_encoder_cpu.AfterStart();
+    }
+    if (error != SVT_ErrorNone) {
       RTC_LOG(LS_ERROR) << "SVT-AV2 rejected " << width_ << "x" << height_;
       svt_av2_enc_deinit_handle(encoder_);
       encoder_ = nullptr;
@@ -96,8 +175,15 @@ class SvtAv2Encoder final : public webrtc::VideoEncoder {
     }
     RTC_LOG(LS_INFO) << "SVT-AV2 " << width_ << "x" << height_ << " preset "
                      << static_cast<int>(config.enc_mode) << " lp "
-                     << config.level_of_parallelism << " "
+                     << config.level_of_parallelism << " tiles "
+                     << (1 << config.tile_columns) << "x"
+                     << (1 << config.tile_rows) << " "
                      << bitrate_bps_ / 1000 << " kbps";
+    {
+      webrtc::MutexLock lock(&g_info_mutex);
+      g_info = {config.enc_mode, MainThreads(config.level_of_parallelism),
+                1 << config.tile_columns, 1 << config.tile_rows};
+    }
     next_pts_ = 0;
     paused_ = rate_changed_ = framerate_changed_ = false;
     receive_failed_ = false;
@@ -192,7 +278,11 @@ class SvtAv2Encoder final : public webrtc::VideoEncoder {
                                 frame.render_time_ms(), frame.rotation(),
                                 frame.color_space()});
     }
-    const SvtErrorType error = svt_av2_enc_send_picture(encoder_, &input);
+    SvtErrorType error;
+    {
+      const Av2CpuMeter::Call cpu(&av2_encoder_cpu);
+      error = svt_av2_enc_send_picture(encoder_, &input);
+    }
     if (error != SVT_ErrorNone) {
       RTC_LOG(LS_ERROR) << "svt_av2_enc_send_picture failed: " << error;
       webrtc::MutexLock lock(&frames_mutex_);
@@ -271,6 +361,7 @@ class SvtAv2Encoder final : public webrtc::VideoEncoder {
       svt_av2_enc_send_picture(encoder_, &end);
       receiver_.join();
     }
+    av2_encoder_cpu.BeforeStop();
     svt_av2_enc_deinit(encoder_);
     svt_av2_enc_deinit_handle(encoder_);
     encoder_ = nullptr;
@@ -380,3 +471,14 @@ std::unique_ptr<webrtc::VideoEncoderFactory> CreateAv2EncoderFactory() {
 }
 
 }  // namespace livekit_ffi
+
+extern "C" void lk_av2_set_encoder_options(int preset, int threads, int levels) {
+  livekit_ffi::g_preset = preset;
+  livekit_ffi::g_threads = threads;
+  livekit_ffi::g_levels = std::clamp(levels, 0, 2);
+}
+
+extern "C" void lk_av2_encoder_info(LkAv2EncoderInfo* info) {
+  webrtc::MutexLock lock(&livekit_ffi::g_info_mutex);
+  *info = livekit_ffi::g_info;
+}

@@ -13,7 +13,12 @@ It is built only when `LK_AV2_DIR` names a folder with
 - `lib/`: the shared libraries `svtav2` and `dav2d`. SVT-AV2 must be shared: a
   static one has symbols in common with libaom, which is in libwebrtc.
 
-`LK_AV2_PRESET` (default 9, over 360p 10) and `LK_AV2_LP` (default up to 6)
-change the encoder's speed and number of threads.
+`LK_AV2_PRESET` (default 9, over 360p 12) changes the encoder's speed.
+
+Threads and tiles follow WebRTC's libaom encoder: 4 threads from 640x360 with
+more than 4 cores, 8 over 1280x720 with more than 8 cores, and one tile per
+thread. SVT-AV2 has at least 3 main threads. `LK_AV2_THREADS`,
+`LK_AV2_TILE_COLS` and `LK_AV2_TILE_ROWS` (log2) override this. Tiles need an
+SVT-AV2 with working tiles: others ignore the setting.
 
     LK_AV2_DIR=... cargo run --release -p libwebrtc --example codec_loopback -- CLIP.y4m AV2X

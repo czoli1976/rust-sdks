@@ -35,3 +35,19 @@ std::unique_ptr<webrtc::VideoEncoderFactory> CreateAv2EncoderFactory();
 std::unique_ptr<webrtc::VideoDecoder> CreateAv2Decoder();
 
 }  // namespace livekit_ffi
+
+// Options for the encoders that start after this call, in the whole process.
+//   preset  0 for automatic, or 7 (slowest) to 12 (fastest)
+//   threads 0 for automatic, or 3, 4, 6 or 8 main encoding threads
+//   levels  0 for a flat structure (L1T1), 1 for groups of 2 frames, 2 for
+//           groups of 4: better compression, but uneven frames and more delay
+extern "C" void lk_av2_set_encoder_options(int preset, int threads, int levels);
+
+// What the encoder that started last really uses. All 0 before the first one.
+struct LkAv2EncoderInfo {
+  int32_t preset;
+  int32_t threads;
+  int32_t tile_columns;
+  int32_t tile_rows;
+};
+extern "C" void lk_av2_encoder_info(LkAv2EncoderInfo* info);

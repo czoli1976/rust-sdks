@@ -22,6 +22,7 @@
 #include "api/video/i420_buffer.h"
 #include "api/video/video_frame.h"
 #include "av2/av2_codec.h"
+#include "av2/av2_cpu.h"
 #include "common_video/include/video_frame_buffer_pool.h"
 #include "dav2d/dav2d.h"
 #include "modules/video_coding/include/video_error_codes.h"
@@ -42,7 +43,10 @@ class Dav2dDecoder final : public webrtc::VideoDecoder {
     options.n_threads = std::clamp(settings.number_of_cores(), 1, 4);
     options.max_frame_delay = 1;  // each frame comes out at once
     options.all_layers = 0;
-    if (dav2d_open(&decoder_, &options) != 0) {
+    av2_decoder_cpu.BeforeStart();
+    const int error = dav2d_open(&decoder_, &options);
+    av2_decoder_cpu.AfterStart();
+    if (error != 0) {
       decoder_ = nullptr;
       return false;
     }
@@ -57,6 +61,7 @@ class Dav2dDecoder final : public webrtc::VideoDecoder {
 
   int32_t Release() override {
     if (decoder_) {
+      av2_decoder_cpu.BeforeStop();
       dav2d_close(&decoder_);
     }
     buffer_pool_.Release();
@@ -68,6 +73,7 @@ class Dav2dDecoder final : public webrtc::VideoDecoder {
     if (!decoder_ || !callback_) {
       return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
     }
+    const Av2CpuMeter::Call cpu(&av2_decoder_cpu);
     Dav2dData data = {};
     uint8_t* bytes = dav2d_data_create(&data, image.size());
     if (!bytes) {
