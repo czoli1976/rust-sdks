@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cstdint>
 #include <cstdlib>
 #include <deque>
 #include <optional>
@@ -66,7 +67,7 @@
 #include "jetson/jetson_encoder_factory.h"
 #endif
 
-#if defined(USE_AV2_CODEC)
+#if defined(USE_AV2_ENCODER)
 #include "av2/av2_codec.h"
 #endif
 
@@ -373,7 +374,7 @@ VideoEncoderFactory::InternalFactory::InternalFactory() {
       CreateAndroidVideoEncoderFactory());
 #endif
 
-#if defined(USE_AV2_CODEC)
+#if defined(USE_AV2_ENCODER)
   AddBackendFactory(factories_, VideoEncoderBackend::Software,
                     CreateAv2EncoderFactory());
 #endif
@@ -855,3 +856,14 @@ std::unique_ptr<webrtc::VideoEncoder> VideoEncoderFactory::Create(
 }
 
 }  // namespace livekit_ffi
+
+// cargo test builds examples. live_loopback refers to these counters, and the
+// real ones are compiled only when LK_AV2_DIR is set.
+#if !defined(USE_AV2_CODEC)
+extern "C" uint64_t lk_av2_encoder_cpu_ns() {
+  return 0;
+}
+extern "C" uint64_t lk_av2_decoder_cpu_ns() {
+  return 0;
+}
+#endif

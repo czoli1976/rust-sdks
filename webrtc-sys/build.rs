@@ -128,19 +128,24 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", webrtc_lib.to_str().unwrap());
 
     // Experimental AV2 with SVT-AV2 and dav2d, built only when LK_AV2_DIR
-    // points to a folder with their include/ and lib/.
+    // points to a folder with their include/ and lib/. Without SVT-AV2 in that
+    // folder, only the decoder is built. A static dav2d is preferred.
     println!("cargo:rerun-if-env-changed=LK_AV2_DIR");
     if let Ok(av2_dir) = env::var("LK_AV2_DIR") {
         let av2_dir = PathBuf::from(av2_dir);
         println!("cargo:rustc-link-search=native={}", av2_dir.join("lib").display());
-        println!("cargo:rustc-link-lib=dylib=svtav2");
-        println!("cargo:rustc-link-lib=dylib=dav2d");
+        let dav2d = if av2_dir.join("lib/libdav2d.a").exists() { "static" } else { "dylib" };
+        println!("cargo:rustc-link-lib={dav2d}=dav2d");
         builder
             .include("src")
             .include(av2_dir.join("include"))
             .define("USE_AV2_CODEC", None)
-            .file("src/av2/svt_av2_encoder.cpp")
+            .file("src/av2/av2_cpu.cpp")
             .file("src/av2/dav2d_decoder.cpp");
+        if av2_dir.join("include/svt_av2_enc.h").exists() {
+            println!("cargo:rustc-link-lib=dylib=svtav2");
+            builder.define("USE_AV2_ENCODER", None).file("src/av2/svt_av2_encoder.cpp");
+        }
     }
 
     for (key, value) in webrtc_sys_build::webrtc_defines() {
