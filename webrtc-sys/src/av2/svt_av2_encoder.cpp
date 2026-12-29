@@ -27,6 +27,7 @@
 #include "api/video/encoded_image.h"
 #include "api/video/i420_buffer.h"
 #include "api/video/video_frame.h"
+#include "api/video/video_frame_buffer.h"
 #include "api/video_codecs/video_encoder.h"
 #include "av2/av2_codec.h"
 #include "modules/video_coding/include/video_codec_interface.h"
@@ -101,6 +102,10 @@ class SvtAv2Encoder final : public webrtc::VideoEncoder {
     next_pts_ = 0;
     paused_ = rate_changed_ = framerate_changed_ = false;
     receive_failed_ = false;
+    nv12_input_supported_.store(true, std::memory_order_relaxed);
+#ifdef SVT_BUFFERFLAG_INPUT_NV12
+    nv12_logged_ = false;
+#endif
     return WEBRTC_VIDEO_CODEC_OK;
   }
 
@@ -141,26 +146,64 @@ class SvtAv2Encoder final : public webrtc::VideoEncoder {
         return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
       }
     }
-    webrtc::scoped_refptr<webrtc::I420BufferInterface> buffer =
-        frame.video_frame_buffer()->ToI420();
-    if (!buffer) {
+    webrtc::scoped_refptr<webrtc::VideoFrameBuffer> raw_buffer =
+        frame.video_frame_buffer();
+    if (!raw_buffer) {
       return WEBRTC_VIDEO_CODEC_ENCODER_FAILURE;
     }
 
-    // SVT-AV2 copies the picture and the changes before it returns
+    // Hold a ref until svt_av2_enc_send_picture() returns (SVT-AV2 copies the
+    // picture synchronously before returning).
     SvtIOFormat picture = {};
-    picture.luma = const_cast<uint8_t*>(buffer->DataY());
-    picture.cb = const_cast<uint8_t*>(buffer->DataU());
-    picture.cr = const_cast<uint8_t*>(buffer->DataV());
-    picture.y_stride = buffer->StrideY();
-    picture.cb_stride = buffer->StrideU();
-    picture.cr_stride = buffer->StrideV();
+    uint32_t input_flags = 0;
+    webrtc::scoped_refptr<webrtc::VideoFrameBuffer> mapped_buffer;
+    webrtc::scoped_refptr<webrtc::I420BufferInterface> i420_buffer;
+#ifdef SVT_BUFFERFLAG_INPUT_NV12
+    bool using_nv12 = false;
+    if (nv12_input_supported_.load(std::memory_order_relaxed)) {
+      if (raw_buffer->type() == webrtc::VideoFrameBuffer::Type::kNative) {
+        webrtc::VideoFrameBuffer::Type preferred_types[] = {
+            webrtc::VideoFrameBuffer::Type::kNV12,
+            webrtc::VideoFrameBuffer::Type::kI420};
+        mapped_buffer = raw_buffer->GetMappedFrameBuffer(preferred_types);
+        if (mapped_buffer) {
+          raw_buffer = mapped_buffer;
+        }
+      }
+      if (raw_buffer->type() == webrtc::VideoFrameBuffer::Type::kNV12) {
+        const webrtc::NV12BufferInterface* nv12 = raw_buffer->GetNV12();
+        if (!nv12) {
+          return WEBRTC_VIDEO_CODEC_ENCODER_FAILURE;
+        }
+        picture.luma = const_cast<uint8_t*>(nv12->DataY());
+        picture.cb = const_cast<uint8_t*>(nv12->DataUV());
+        picture.cr = nullptr;
+        picture.y_stride = nv12->StrideY();
+        picture.cb_stride = nv12->StrideUV();
+        picture.cr_stride = 0;
+        input_flags = SVT_BUFFERFLAG_INPUT_NV12;
+        using_nv12 = true;
+      }
+    }
+    if (!using_nv12)
+#endif
+    {
+      i420_buffer = raw_buffer->ToI420();
+      if (!i420_buffer) {
+        return WEBRTC_VIDEO_CODEC_ENCODER_FAILURE;
+      }
+      FillPlanarPicture(*i420_buffer, &picture);
+    }
+
+    const uint32_t chroma_width = (width_ + 1) / 2;
+    const uint32_t chroma_height = (height_ + 1) / 2;
 
     SvtBufferHeaderType input = {};
     input.size = sizeof(input);
     input.p_buffer = reinterpret_cast<uint8_t*>(&picture);
-    input.n_filled_len = width_ * height_ * 3 / 2;
+    input.n_filled_len = width_ * height_ + 2 * chroma_width * chroma_height;
     input.pts = next_pts_;
+    input.flags = input_flags;
     input.pic_type =
         key_frame_due_ ? SVT_AV2_KEY_PICTURE : SVT_AV2_INVALID_PICTURE;
 
@@ -192,7 +235,29 @@ class SvtAv2Encoder final : public webrtc::VideoEncoder {
                                 frame.render_time_ms(), frame.rotation(),
                                 frame.color_space()});
     }
-    const SvtErrorType error = svt_av2_enc_send_picture(encoder_, &input);
+    SvtErrorType error = svt_av2_enc_send_picture(encoder_, &input);
+#ifdef SVT_BUFFERFLAG_INPUT_NV12
+    if (using_nv12 && error == SVT_ErrorBadParameter) {
+      // The runtime libsvtav2 may predate per-frame NV12 input flags and
+      // reject cr == nullptr. Fall back cleanly to planar I420 for this frame
+      // and the remainder of the session.
+      RTC_LOG(LS_WARNING)
+          << "SVT-AV2 runtime rejected NV12 input; falling back to planar I420";
+      nv12_input_supported_.store(false, std::memory_order_relaxed);
+      i420_buffer = raw_buffer->ToI420();
+      if (!i420_buffer) {
+        webrtc::MutexLock lock(&frames_mutex_);
+        frames_.erase(next_pts_);
+        return WEBRTC_VIDEO_CODEC_ENCODER_FAILURE;
+      }
+      FillPlanarPicture(*i420_buffer, &picture);
+      input.flags = 0;
+      error = svt_av2_enc_send_picture(encoder_, &input);
+    } else if (using_nv12 && error == SVT_ErrorNone && !nv12_logged_) {
+      RTC_LOG(LS_INFO) << "SVT-AV2 using direct NV12 input";
+      nv12_logged_ = true;
+    }
+#endif
     if (error != SVT_ErrorNone) {
       RTC_LOG(LS_ERROR) << "svt_av2_enc_send_picture failed: " << error;
       webrtc::MutexLock lock(&frames_mutex_);
@@ -235,7 +300,16 @@ class SvtAv2Encoder final : public webrtc::VideoEncoder {
     info.supports_native_handle = false;
     info.is_hardware_accelerated = false;
     info.supports_simulcast = false;
+#ifdef SVT_BUFFERFLAG_INPUT_NV12
+    if (nv12_input_supported_.load(std::memory_order_relaxed)) {
+      info.preferred_pixel_formats = {webrtc::VideoFrameBuffer::Type::kNV12,
+                                      webrtc::VideoFrameBuffer::Type::kI420};
+    } else {
+      info.preferred_pixel_formats = {webrtc::VideoFrameBuffer::Type::kI420};
+    }
+#else
     info.preferred_pixel_formats = {webrtc::VideoFrameBuffer::Type::kI420};
+#endif
     // Pixels, lowest bitrate to start at, lowest and highest bitrate. WebRTC
     // goes to the next smaller size under 80% of the second number, and to the
     // next larger one over 95% of the last, so the ranges overlap.
@@ -251,6 +325,16 @@ class SvtAv2Encoder final : public webrtc::VideoEncoder {
   }
 
  private:
+  static void FillPlanarPicture(const webrtc::I420BufferInterface& buffer,
+                                SvtIOFormat* picture) {
+    picture->luma = const_cast<uint8_t*>(buffer.DataY());
+    picture->cb = const_cast<uint8_t*>(buffer.DataU());
+    picture->cr = const_cast<uint8_t*>(buffer.DataV());
+    picture->y_stride = buffer.StrideY();
+    picture->cb_stride = buffer.StrideU();
+    picture->cr_stride = buffer.StrideV();
+  }
+
   struct FrameInfo {
     uint32_t rtp_timestamp;
     int64_t ntp_time_ms;
@@ -343,12 +427,16 @@ class SvtAv2Encoder final : public webrtc::VideoEncoder {
   SvtComponentType* encoder_ = nullptr;
   std::thread receiver_;
   std::atomic<bool> receive_failed_{false};
+  std::atomic<bool> nv12_input_supported_{true};
   uint32_t width_ = 0;
   uint32_t height_ = 0;
   uint32_t framerate_ = 0;
   uint32_t bitrate_bps_ = 0;
   int64_t next_pts_ = 0;
   bool paused_ = false;
+#ifdef SVT_BUFFERFLAG_INPUT_NV12
+  bool nv12_logged_ = false;
+#endif
   // Kept until a frame is sent
   bool key_frame_due_ = false;
   bool rate_changed_ = false;

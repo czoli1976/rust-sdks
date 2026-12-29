@@ -1,0 +1,269 @@
+// Copyright 2026 LiveKit, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! End-to-end loopback test verifying that `SvtAv2Encoder` encodes both
+//! `NV12Buffer` and `I420Buffer` frames (mixed on the same track) and that
+//! `dav2d` decodes them with accurate luma and chroma planes.
+
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::time::{Duration, Instant};
+
+use libwebrtc::{
+    media_stream_track::MediaStreamTrack,
+    peer_connection::*,
+    peer_connection_factory::{native::PeerConnectionFactoryExt, *},
+    prelude::*,
+    rtp_transceiver::RtpTransceiverInit,
+    stats::RtcStats,
+    video_source::native::NativeVideoSource,
+    video_stream::native::NativeVideoStream,
+    MediaType,
+};
+use tokio::sync::mpsc;
+use tokio_stream::StreamExt;
+
+const WIDTH: u32 = 320;
+const HEIGHT: u32 = 180;
+
+/// Deterministic 8-bit 4:2:0 color bars + gradient with distinct U and V values
+/// so any U/V swap or stride corruption immediately shows up in chroma PSNR.
+fn make_reference_planes(width: u32, height: u32) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let (w, h) = (width as usize, height as usize);
+    let (cw, ch) = (w / 2, h / 2);
+    let mut y = vec![0u8; w * h];
+    let mut u = vec![0u8; cw * ch];
+    let mut v = vec![0u8; cw * ch];
+
+    for row in 0..h {
+        for col in 0..w {
+            y[row * w + col] = (32 + ((col * 180) / w) + ((row * 30) / h)) as u8;
+        }
+    }
+    for row in 0..ch {
+        for col in 0..cw {
+            // Asymmetric U (left-to-right ramp) and V (top-to-bottom ramp)
+            u[row * cw + col] = (64 + (col * 128) / cw) as u8;
+            v[row * cw + col] = (192 - (row * 128) / ch) as u8;
+        }
+    }
+    (y, u, v)
+}
+
+fn build_i420(width: u32, height: u32, y_ref: &[u8], u_ref: &[u8], v_ref: &[u8]) -> I420Buffer {
+    let mut buf = I420Buffer::new(width, height);
+    let (sy, su, sv) = buf.strides();
+    let (y, u, v) = buf.data_mut();
+    let (w, h) = (width as usize, height as usize);
+    let (cw, ch) = (w / 2, h / 2);
+
+    for row in 0..h {
+        y[row * sy as usize..row * sy as usize + w].copy_from_slice(&y_ref[row * w..(row + 1) * w]);
+    }
+    for row in 0..ch {
+        u[row * su as usize..row * su as usize + cw]
+            .copy_from_slice(&u_ref[row * cw..(row + 1) * cw]);
+        v[row * sv as usize..row * sv as usize + cw]
+            .copy_from_slice(&v_ref[row * cw..(row + 1) * cw]);
+    }
+    buf
+}
+
+fn build_nv12(width: u32, height: u32, y_ref: &[u8], u_ref: &[u8], v_ref: &[u8]) -> NV12Buffer {
+    // Use an intentionally padded stride to exercise non-tight stride handling.
+    let stride_y = width + 32;
+    let stride_uv = width + 32;
+    let mut buf = NV12Buffer::with_strides(width, height, stride_y, stride_uv);
+    let (sy, suv) = buf.strides();
+    let (y, uv) = buf.data_mut();
+    let (w, h) = (width as usize, height as usize);
+    let (cw, ch) = (w / 2, h / 2);
+
+    for row in 0..h {
+        y[row * sy as usize..row * sy as usize + w].copy_from_slice(&y_ref[row * w..(row + 1) * w]);
+    }
+    for row in 0..ch {
+        let dst_row = &mut uv[row * suv as usize..row * suv as usize + cw * 2];
+        for col in 0..cw {
+            dst_row[2 * col] = u_ref[row * cw + col];
+            dst_row[2 * col + 1] = v_ref[row * cw + col];
+        }
+    }
+    buf
+}
+
+fn plane_psnr(actual: &[u8], stride: usize, expected: &[u8], width: usize, height: usize) -> f64 {
+    let mut sse = 0u64;
+    for row in 0..height {
+        let a = &actual[row * stride..row * stride + width];
+        let e = &expected[row * width..(row + 1) * width];
+        for (&x, &y) in a.iter().zip(e.iter()) {
+            let d = x.abs_diff(y) as u64;
+            sse += d * d;
+        }
+    }
+    let count = (width * height) as f64;
+    10.0 * (255.0 * 255.0 * count / (sse as f64).max(1.0)).log10()
+}
+
+#[tokio::test]
+async fn av2_encodes_mixed_nv12_and_i420_frames() {
+    let _ = env_logger::try_init();
+    let factory = PeerConnectionFactory::default();
+    let av2_codecs: Vec<_> = factory
+        .get_rtp_sender_capabilities(MediaType::Video)
+        .codecs
+        .into_iter()
+        .filter(|c| {
+            c.mime_type.eq_ignore_ascii_case("video/AV2X")
+                || c.mime_type.eq_ignore_ascii_case("video/rtx")
+        })
+        .collect();
+    if !av2_codecs.iter().any(|c| c.mime_type.eq_ignore_ascii_case("video/AV2X")) {
+        // AV2 is optional and built only when LK_AV2_DIR is set.
+        return;
+    }
+
+    let config = RtcConfiguration::default();
+    let sender_pc = factory.create_peer_connection(config.clone()).unwrap();
+    let receiver_pc = factory.create_peer_connection(config).unwrap();
+
+    let (to_receiver, mut for_receiver) = mpsc::unbounded_channel();
+    let (to_sender, mut for_sender) = mpsc::unbounded_channel();
+    sender_pc.on_ice_candidate(Some(Box::new(move |c| drop(to_receiver.send(c)))));
+    receiver_pc.on_ice_candidate(Some(Box::new(move |c| drop(to_sender.send(c)))));
+
+    let (track_tx, mut track_rx) = mpsc::unbounded_channel();
+    receiver_pc.on_track(Some(Box::new(move |event| drop(track_tx.send(event.track)))));
+
+    let source = NativeVideoSource::new(VideoResolution { width: WIDTH, height: HEIGHT }, false);
+    let track = factory.create_video_track("av2-nv12", source.clone());
+    let transceiver = sender_pc
+        .add_transceiver(
+            MediaStreamTrack::Video(track),
+            RtpTransceiverInit {
+                direction: RtpTransceiverDirection::SendOnly,
+                stream_ids: vec!["av2-nv12".into()],
+                send_encodings: vec![RtpEncodingParameters {
+                    max_bitrate: Some(800_000),
+                    max_framerate: Some(30.0),
+                    ..Default::default()
+                }],
+            },
+        )
+        .unwrap();
+    transceiver.set_codec_preferences(av2_codecs).unwrap();
+
+    let offer = sender_pc.create_offer(OfferOptions::default()).await.unwrap();
+    sender_pc.set_local_description(offer.clone()).await.unwrap();
+    receiver_pc.set_remote_description(offer).await.unwrap();
+    let answer = receiver_pc.create_answer(AnswerOptions::default()).await.unwrap();
+    receiver_pc.set_local_description(answer.clone()).await.unwrap();
+    sender_pc.set_remote_description(answer).await.unwrap();
+
+    let (sender_ice, receiver_ice) = (sender_pc.clone(), receiver_pc.clone());
+    let ice_a = tokio::spawn(async move {
+        while let Some(c) = for_receiver.recv().await {
+            let _ = receiver_ice.add_ice_candidate(c).await;
+        }
+    });
+    let ice_b = tokio::spawn(async move {
+        while let Some(c) = for_sender.recv().await {
+            let _ = sender_ice.add_ice_candidate(c).await;
+        }
+    });
+
+    let (y_ref, u_ref, v_ref) = make_reference_planes(WIDTH, HEIGHT);
+    let nv12_buf = build_nv12(WIDTH, HEIGHT, &y_ref, &u_ref, &v_ref);
+    let i420_buf = build_i420(WIDTH, HEIGHT, &y_ref, &u_ref, &v_ref);
+
+    let feeder = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(33));
+        let start = Instant::now();
+        for i in 0u64.. {
+            tick.tick().await;
+            let ts = start.elapsed().as_micros() as i64;
+            // Send predominantly NV12 frames interleaved with planar I420 frames
+            // to exercise per-frame layout switching on one encoder instance.
+            if i % 3 == 2 {
+                let mut frame = VideoFrame::new(VideoRotation::VideoRotation0, &i420_buf);
+                frame.timestamp_us = ts;
+                source.capture_frame(&frame);
+            } else {
+                let mut frame = VideoFrame::new(VideoRotation::VideoRotation0, &nv12_buf);
+                frame.timestamp_us = ts;
+                source.capture_frame(&frame);
+            }
+        }
+    });
+
+    let track = tokio::time::timeout(Duration::from_secs(10), track_rx.recv())
+        .await
+        .expect("no remote track arrived")
+        .unwrap();
+    let MediaStreamTrack::Video(video_track) = track else {
+        panic!("expected video track");
+    };
+    let mut stream = NativeVideoStream::new(video_track);
+
+    let mut decoded_count = 0usize;
+    let mut best_y_psnr = 0.0f64;
+    let mut best_u_psnr = 0.0f64;
+    let mut best_v_psnr = 0.0f64;
+    let deadline = Instant::now() + Duration::from_secs(12);
+
+    while decoded_count < 15 && Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let Ok(Some(frame)) = tokio::time::timeout(remaining, stream.next()).await else {
+            break;
+        };
+        let i420 = frame.buffer.to_i420();
+        if i420.width() == WIDTH && i420.height() == HEIGHT {
+            let (sy, su, sv) = i420.strides();
+            let (dy, du, dv) = i420.data();
+            let (w, h) = (WIDTH as usize, HEIGHT as usize);
+            best_y_psnr = best_y_psnr.max(plane_psnr(dy, sy as usize, &y_ref, w, h));
+            best_u_psnr = best_u_psnr.max(plane_psnr(du, su as usize, &u_ref, w / 2, h / 2));
+            best_v_psnr = best_v_psnr.max(plane_psnr(dv, sv as usize, &v_ref, w / 2, h / 2));
+            decoded_count += 1;
+        }
+    }
+
+    let mut encoder_impl = String::new();
+    let mut frames_encoded = 0u32;
+    for stat in transceiver.sender().get_stats().await.unwrap() {
+        if let RtcStats::OutboundRtp(s) = stat {
+            encoder_impl = s.outbound.encoder_implementation;
+            frames_encoded = s.outbound.frames_encoded;
+        }
+    }
+
+    feeder.abort();
+    ice_a.abort();
+    ice_b.abort();
+    sender_pc.close();
+    receiver_pc.close();
+
+    assert!(
+        decoded_count >= 10,
+        "expected >= 10 decoded frames, got {decoded_count} (encoded {frames_encoded} via {encoder_impl})"
+    );
+    assert_eq!(encoder_impl, "SVT-AV2", "expected SVT-AV2 encoder");
+    println!(
+        "AV2 NV12+I420 loopback: decoded {decoded_count} frames (encoded {frames_encoded} via {encoder_impl}), best PSNR Y={best_y_psnr:.2} dB U={best_u_psnr:.2} dB V={best_v_psnr:.2} dB"
+    );
+    assert!(best_y_psnr >= 30.0, "luma PSNR too low: {best_y_psnr:.2} dB");
+    assert!(best_u_psnr >= 30.0, "Cb/U PSNR too low: {best_u_psnr:.2} dB");
+    assert!(best_v_psnr >= 30.0, "Cr/V PSNR too low: {best_v_psnr:.2} dB");
+}
