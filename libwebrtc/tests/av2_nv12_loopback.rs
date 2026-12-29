@@ -18,7 +18,13 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
 
 use libwebrtc::{
     media_stream_track::MediaStreamTrack,
@@ -188,15 +194,19 @@ async fn av2_encodes_mixed_nv12_and_i420_frames() {
     let nv12_buf = build_nv12(WIDTH, HEIGHT, &y_ref, &u_ref, &v_ref);
     let i420_buf = build_i420(WIDTH, HEIGHT, &y_ref, &u_ref, &v_ref);
 
+    // Phase 1 sends NV12 frames exclusively so good I420 frames cannot mask
+    // NV12 stride or U/V corruption; Phase 2 interleaves NV12 and I420 on the
+    // same encoder instance to exercise per-frame layout switching.
+    let mixed_phase = Arc::new(AtomicBool::new(false));
+    let feeder_mixed = mixed_phase.clone();
+
     let feeder = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(33));
         let start = Instant::now();
         for i in 0u64.. {
             tick.tick().await;
             let ts = start.elapsed().as_micros() as i64;
-            // Send predominantly NV12 frames interleaved with planar I420 frames
-            // to exercise per-frame layout switching on one encoder instance.
-            if i % 3 == 2 {
+            if feeder_mixed.load(Ordering::Acquire) && i % 2 == 1 {
                 let mut frame = VideoFrame::new(VideoRotation::VideoRotation0, &i420_buf);
                 frame.timestamp_us = ts;
                 source.capture_frame(&frame);
@@ -217,26 +227,55 @@ async fn av2_encodes_mixed_nv12_and_i420_frames() {
     };
     let mut stream = NativeVideoStream::new(video_track);
 
-    let mut decoded_count = 0usize;
-    let mut best_y_psnr = 0.0f64;
-    let mut best_u_psnr = 0.0f64;
-    let mut best_v_psnr = 0.0f64;
-    let deadline = Instant::now() + Duration::from_secs(12);
+    const WARMUP_FRAMES: usize = 2;
+    const NV12_CHECKED_FRAMES: usize = 10;
+    const MIXED_CHECKED_FRAMES: usize = 12;
 
-    while decoded_count < 15 && Instant::now() < deadline {
+    let mut nv12_decoded = 0usize;
+    let mut nv12_checked = 0usize;
+    let mut nv12_min_y = f64::INFINITY;
+    let mut nv12_min_u = f64::INFINITY;
+    let mut nv12_min_v = f64::INFINITY;
+
+    let mut mixed_checked = 0usize;
+    let mut mixed_min_y = f64::INFINITY;
+    let mut mixed_min_u = f64::INFINITY;
+    let mut mixed_min_v = f64::INFINITY;
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+
+    while mixed_checked < MIXED_CHECKED_FRAMES && Instant::now() < deadline {
         let remaining = deadline.saturating_duration_since(Instant::now());
         let Ok(Some(frame)) = tokio::time::timeout(remaining, stream.next()).await else {
             break;
         };
         let i420 = frame.buffer.to_i420();
-        if i420.width() == WIDTH && i420.height() == HEIGHT {
-            let (sy, su, sv) = i420.strides();
-            let (dy, du, dv) = i420.data();
-            let (w, h) = (WIDTH as usize, HEIGHT as usize);
-            best_y_psnr = best_y_psnr.max(plane_psnr(dy, sy as usize, &y_ref, w, h));
-            best_u_psnr = best_u_psnr.max(plane_psnr(du, su as usize, &u_ref, w / 2, h / 2));
-            best_v_psnr = best_v_psnr.max(plane_psnr(dv, sv as usize, &v_ref, w / 2, h / 2));
-            decoded_count += 1;
+        if i420.width() != WIDTH || i420.height() != HEIGHT {
+            continue;
+        }
+        let (sy, su, sv) = i420.strides();
+        let (dy, du, dv) = i420.data();
+        let (w, h) = (WIDTH as usize, HEIGHT as usize);
+        let y_psnr = plane_psnr(dy, sy as usize, &y_ref, w, h);
+        let u_psnr = plane_psnr(du, su as usize, &u_ref, w / 2, h / 2);
+        let v_psnr = plane_psnr(dv, sv as usize, &v_ref, w / 2, h / 2);
+
+        if nv12_checked < NV12_CHECKED_FRAMES {
+            nv12_decoded += 1;
+            if nv12_decoded > WARMUP_FRAMES {
+                nv12_min_y = nv12_min_y.min(y_psnr);
+                nv12_min_u = nv12_min_u.min(u_psnr);
+                nv12_min_v = nv12_min_v.min(v_psnr);
+                nv12_checked += 1;
+                if nv12_checked == NV12_CHECKED_FRAMES {
+                    mixed_phase.store(true, Ordering::Release);
+                }
+            }
+        } else {
+            mixed_min_y = mixed_min_y.min(y_psnr);
+            mixed_min_u = mixed_min_u.min(u_psnr);
+            mixed_min_v = mixed_min_v.min(v_psnr);
+            mixed_checked += 1;
         }
     }
 
@@ -255,15 +294,22 @@ async fn av2_encodes_mixed_nv12_and_i420_frames() {
     sender_pc.close();
     receiver_pc.close();
 
-    assert!(
-        decoded_count >= 10,
-        "expected >= 10 decoded frames, got {decoded_count} (encoded {frames_encoded} via {encoder_impl})"
+    assert_eq!(
+        nv12_checked, NV12_CHECKED_FRAMES,
+        "expected {NV12_CHECKED_FRAMES} NV12-only decoded frames after warm-up, got {nv12_checked} (encoded {frames_encoded} via {encoder_impl})"
+    );
+    assert_eq!(
+        mixed_checked, MIXED_CHECKED_FRAMES,
+        "expected {MIXED_CHECKED_FRAMES} mixed NV12/I420 decoded frames, got {mixed_checked} (encoded {frames_encoded} via {encoder_impl})"
     );
     assert_eq!(encoder_impl, "SVT-AV2", "expected SVT-AV2 encoder");
     println!(
-        "AV2 NV12+I420 loopback: decoded {decoded_count} frames (encoded {frames_encoded} via {encoder_impl}), best PSNR Y={best_y_psnr:.2} dB U={best_u_psnr:.2} dB V={best_v_psnr:.2} dB"
+        "AV2 NV12 loopback ({frames_encoded} encoded via {encoder_impl}): NV12-only min PSNR Y={nv12_min_y:.2} dB U={nv12_min_u:.2} dB V={nv12_min_v:.2} dB; mixed min PSNR Y={mixed_min_y:.2} dB U={mixed_min_u:.2} dB V={mixed_min_v:.2} dB"
     );
-    assert!(best_y_psnr >= 30.0, "luma PSNR too low: {best_y_psnr:.2} dB");
-    assert!(best_u_psnr >= 30.0, "Cb/U PSNR too low: {best_u_psnr:.2} dB");
-    assert!(best_v_psnr >= 30.0, "Cr/V PSNR too low: {best_v_psnr:.2} dB");
+    assert!(nv12_min_y >= 30.0, "NV12-only min luma PSNR too low: {nv12_min_y:.2} dB");
+    assert!(nv12_min_u >= 30.0, "NV12-only min Cb/U PSNR too low: {nv12_min_u:.2} dB");
+    assert!(nv12_min_v >= 30.0, "NV12-only min Cr/V PSNR too low: {nv12_min_v:.2} dB");
+    assert!(mixed_min_y >= 30.0, "mixed min luma PSNR too low: {mixed_min_y:.2} dB");
+    assert!(mixed_min_u >= 30.0, "mixed min Cb/U PSNR too low: {mixed_min_u:.2} dB");
+    assert!(mixed_min_v >= 30.0, "mixed min Cr/V PSNR too low: {mixed_min_v:.2} dB");
 }

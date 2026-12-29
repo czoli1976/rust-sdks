@@ -239,11 +239,9 @@ class SvtAv2Encoder final : public webrtc::VideoEncoder {
 #ifdef SVT_BUFFERFLAG_INPUT_NV12
     if (using_nv12 && error == SVT_ErrorBadParameter) {
       // The runtime libsvtav2 may predate per-frame NV12 input flags and
-      // reject cr == nullptr. Fall back cleanly to planar I420 for this frame
-      // and the remainder of the session.
-      RTC_LOG(LS_WARNING)
-          << "SVT-AV2 runtime rejected NV12 input; falling back to planar I420";
-      nv12_input_supported_.store(false, std::memory_order_relaxed);
+      // reject cr == nullptr. Retry once as planar I420 and disable NV12
+      // only if that retry succeeds, so unrelated parameter errors do not
+      // permanently disable NV12 for the rest of the session.
       i420_buffer = raw_buffer->ToI420();
       if (!i420_buffer) {
         webrtc::MutexLock lock(&frames_mutex_);
@@ -253,6 +251,11 @@ class SvtAv2Encoder final : public webrtc::VideoEncoder {
       FillPlanarPicture(*i420_buffer, &picture);
       input.flags = 0;
       error = svt_av2_enc_send_picture(encoder_, &input);
+      if (error == SVT_ErrorNone) {
+        RTC_LOG(LS_WARNING)
+            << "SVT-AV2 runtime rejected NV12 input; falling back to planar I420";
+        nv12_input_supported_.store(false, std::memory_order_relaxed);
+      }
     } else if (using_nv12 && error == SVT_ErrorNone && !nv12_logged_) {
       RTC_LOG(LS_INFO) << "SVT-AV2 using direct NV12 input";
       nv12_logged_ = true;
