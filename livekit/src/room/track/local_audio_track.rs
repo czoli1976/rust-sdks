@@ -147,6 +147,29 @@ impl LocalAudioTrack {
         self.source.clone()
     }
 
+    /// Attach, replace, or remove a custom audio processor on this track.
+    ///
+    /// For `RtcAudioSource::Native`, the processor runs inside `NativeAudioSource::capture_frame`.
+    /// For `RtcAudioSource::Device` (`PlatformAudio`), it installs WebRTC's post-AEC
+    /// `CapturePostProcessing` hook.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_processor(&self, processor: Option<Box<dyn AudioTrackProcessor>>) {
+        match &self.source {
+            RtcAudioSource::Native(native) => native.set_processor(processor),
+            RtcAudioSource::Device => {
+                libwebrtc::audio_processor::capture_post::set_processor(processor);
+            }
+            #[allow(unreachable_patterns)]
+            _ => {}
+        }
+    }
+
+    /// Remove any attached audio processor from this track.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn clear_processor(&self) {
+        self.set_processor(None);
+    }
+
     pub fn is_remote(&self) -> bool {
         false
     }

@@ -35,7 +35,8 @@ pub use crate::{
         TrackSource, VideoTrack,
     },
     ConnectionState, DataPacket, DataPacketKind, Room, RoomError, RoomEvent, RoomOptions,
-    RoomResult, RoomSdkOptions, SipDTMF, Transcription, TranscriptionSegment,
+    RoomResult, RoomSdkOptions, SipDTMF, Transcription, TranscriptionSegment, AudioTrackProcessor,
+    VideoTrackProcessor,
 };
 
 // Platform audio device management (native platforms only)

@@ -12,11 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
+
 use cxx::SharedPtr;
+use parking_lot::Mutex;
 use tokio::sync::oneshot;
 use webrtc_sys::audio_track as sys_at;
 
-use crate::{audio_frame::AudioFrame, audio_source::AudioSourceOptions, RtcError, RtcErrorType};
+use crate::{
+    audio_frame::AudioFrame, audio_processor::AudioTrackProcessor, audio_source::AudioSourceOptions,
+    RtcError, RtcErrorType,
+};
+
+struct AudioProcessorSlot {
+    processor: Box<dyn AudioTrackProcessor>,
+    format: Option<(u32, u32)>,
+    f32_buf: Vec<f32>,
+    i16_buf: Vec<i16>,
+}
 
 #[derive(Clone)]
 pub struct NativeAudioSource {
@@ -24,6 +37,7 @@ pub struct NativeAudioSource {
     sample_rate: u32,
     num_channels: u32,
     queue_size_samples: u32,
+    processor: Arc<Mutex<Option<AudioProcessorSlot>>>,
 }
 
 impl NativeAudioSource {
@@ -62,7 +76,13 @@ impl NativeAudioSource {
         );
 
         let queue_size_samples = (queue_size_ms * sample_rate * num_channels) / 1000;
-        Self { sys_handle, sample_rate, num_channels, queue_size_samples }
+        Self {
+            sys_handle,
+            sample_rate,
+            num_channels,
+            queue_size_samples,
+            processor: Arc::new(Mutex::new(None)),
+        }
     }
 
     pub fn sys_handle(&self) -> SharedPtr<sys_at::ffi::AudioTrackSource> {
@@ -89,6 +109,64 @@ impl NativeAudioSource {
         self.sys_handle.clear_buffer();
     }
 
+    /// Attach, replace, or remove an audio processor on this source.
+    pub fn set_processor(&self, processor: Option<Box<dyn AudioTrackProcessor>>) {
+        let old = {
+            let mut guard = self.processor.lock();
+            let prev = guard.take();
+            if let Some(p) = processor {
+                *guard = Some(AudioProcessorSlot {
+                    processor: p,
+                    format: None,
+                    f32_buf: Vec::new(),
+                    i16_buf: Vec::new(),
+                });
+            }
+            prev
+        };
+        if let Some(mut slot) = old {
+            slot.processor.destroy();
+        }
+    }
+
+    /// Remove any attached audio processor.
+    pub fn clear_processor(&self) {
+        self.set_processor(None);
+    }
+
+    fn maybe_process(&self, input: &[i16]) -> Option<Vec<i16>> {
+        let mut guard = self.processor.lock();
+        let slot = guard.as_mut()?;
+        let format = (self.sample_rate, self.num_channels);
+        if slot.format != Some(format) {
+            if let Err(e) = slot.processor.init(format.0, format.1) {
+                log::warn!("audio track processor init failed: {e}");
+                return None;
+            }
+            slot.format = Some(format);
+        }
+        let chunk_len = ((self.sample_rate / 100) * self.num_channels) as usize;
+        if chunk_len == 0 || input.len() % chunk_len != 0 {
+            return None;
+        }
+        slot.f32_buf.resize(chunk_len, 0.0);
+        slot.i16_buf.clear();
+        slot.i16_buf.reserve(input.len());
+        for chunk in input.chunks_exact(chunk_len) {
+            for (dst, &s) in slot.f32_buf.iter_mut().zip(chunk.iter()) {
+                *dst = s as f32 * (1.0 / 32768.0);
+            }
+            if let Err(e) = slot.processor.process_f32(&mut slot.f32_buf) {
+                log::warn!("audio track processor error: {e}");
+                return None;
+            }
+            for &s in &slot.f32_buf {
+                slot.i16_buf.push((s * 32768.0).clamp(-32768.0, 32767.0) as i16);
+            }
+        }
+        Some(slot.i16_buf.clone())
+    }
+
     pub async fn capture_frame(&self, frame: &AudioFrame<'_>) -> Result<(), RtcError> {
         if self.sample_rate != frame.sample_rate || self.num_channels != frame.num_channels {
             return Err(RtcError {
@@ -97,17 +175,20 @@ impl NativeAudioSource {
             });
         }
 
+        let processed = self.maybe_process(frame.data.as_ref());
+        let data_slice: &[i16] = processed.as_deref().unwrap_or_else(|| frame.data.as_ref());
+
         // Fast path: no buffering
         if self.queue_size_samples == 0 {
             // frame size must be 10ms for fast path
             let expected_frames_per_ch = (self.sample_rate / 100) as usize;
-            if frame.data.len() % (self.num_channels as usize) != 0 {
+            if data_slice.len() % (self.num_channels as usize) != 0 {
                 return Err(RtcError {
                     error_type: RtcErrorType::InvalidState,
                     message: "frame.data length not divisible by channel count".to_owned(),
                 });
             }
-            let nb_frames = frame.data.len() / (self.num_channels as usize);
+            let nb_frames = data_slice.len() / (self.num_channels as usize);
             if nb_frames != expected_frames_per_ch {
                 return Err(RtcError {
                     error_type: RtcErrorType::InvalidState,
@@ -125,12 +206,11 @@ impl NativeAudioSource {
             }
 
             unsafe {
-                let data: &[i16] = frame.data.as_ref();
                 // Use a valid no-op callback instead of null for safety
                 // In release mode, transmuting null pointers can cause UB
                 let noop_callback = sys_at::CompleteCallback(noop_complete_callback);
                 let ok = self.sys_handle.capture_frame(
-                    data,
+                    data_slice,
                     self.sample_rate,
                     self.num_channels,
                     nb_frames,
@@ -154,7 +234,7 @@ impl NativeAudioSource {
         }
 
         // iterate over chunks of self._queue_size_samples
-        for chunk in frame.data.chunks(self.queue_size_samples as usize) {
+        for chunk in data_slice.chunks(self.queue_size_samples as usize) {
             let nb_frames = chunk.len() / self.num_channels as usize;
             let (tx, rx) = oneshot::channel::<()>();
             let ctx = Box::new(tx);
@@ -209,12 +289,19 @@ mod tests {
     use std::{
         future::Future,
         pin::pin,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
         task::{Context, Poll, Waker},
         time::Duration,
     };
 
     use super::NativeAudioSource;
-    use crate::{audio_frame::AudioFrame, audio_source::AudioSourceOptions};
+    use crate::{
+        audio_frame::AudioFrame, audio_processor::AudioTrackProcessor,
+        audio_source::AudioSourceOptions,
+    };
 
     /// A buffering source is drained by a task that runs every 10 ms on a queue of its own.
     /// Dropping the source at any point of that task's work must end the task before the
@@ -242,5 +329,44 @@ mod tests {
             std::thread::sleep(Duration::from_micros(round * 37 % 10_000));
             drop(source);
         }
+    }
+
+    #[test]
+    fn audio_processor_transforms_10ms_chunks() {
+        struct GainProc {
+            gain: f32,
+            calls: Arc<AtomicUsize>,
+            destroyed: Arc<AtomicUsize>,
+        }
+        impl AudioTrackProcessor for GainProc {
+            fn process_f32(&mut self, samples: &mut [f32]) -> Result<(), String> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                for s in samples.iter_mut() {
+                    *s *= self.gain;
+                }
+                Ok(())
+            }
+            fn destroy(&mut self) {
+                self.destroyed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let destroyed = Arc::new(AtomicUsize::new(0));
+        let src = NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 100);
+        src.set_processor(Some(Box::new(GainProc {
+            gain: 0.5,
+            calls: calls.clone(),
+            destroyed: destroyed.clone(),
+        })));
+
+        let input = vec![16384i16; 960]; // 20 ms = 2 x 10 ms chunks
+        let out = src.maybe_process(&input).expect("processor should run");
+        assert_eq!(out.len(), 960);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert!((out[0] - 8192).abs() <= 1, "got {}", out[0]);
+
+        src.clear_processor();
+        assert_eq!(destroyed.load(Ordering::Relaxed), 1);
     }
 }

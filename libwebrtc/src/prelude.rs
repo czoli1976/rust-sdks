@@ -14,6 +14,7 @@
 
 pub use crate::{
     audio_frame::AudioFrame,
+    audio_processor::AudioTrackProcessor,
     audio_source::{AudioSourceOptions, RtcAudioSource},
     audio_track::RtcAudioTrack,
     data_channel::{DataBuffer, DataChannel, DataChannelError, DataChannelInit, DataChannelState},
@@ -37,6 +38,7 @@ pub use crate::{
         BoxVideoBuffer, BoxVideoFrame, I010Buffer, I420ABuffer, I420Buffer, I422Buffer, I444Buffer,
         NV12Buffer, VideoBuffer, VideoBufferType, VideoFormatType, VideoFrame, VideoRotation,
     },
+    video_processor::VideoTrackProcessor,
     video_source::{RtcVideoSource, VideoResolution},
     video_track::RtcVideoTrack,
     MediaType, RtcError, RtcErrorType,

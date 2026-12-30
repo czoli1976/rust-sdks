@@ -97,6 +97,19 @@ pub mod native {
             self.handle.capture_frame(frame)
         }
 
+        /// Attach, replace, or remove a custom video frame processor on this source.
+        pub fn set_processor(
+            &self,
+            processor: Option<Box<dyn crate::video_processor::VideoTrackProcessor>>,
+        ) {
+            self.handle.set_processor(processor);
+        }
+
+        /// Remove any attached custom video frame processor from this source.
+        pub fn clear_processor(&self) {
+            self.handle.clear_processor();
+        }
+
         /// Captures a Jetson DMA-buffer backed video frame.
         ///
         /// `pixel_format` is `0` for NV12 and `1` for YUV420M.

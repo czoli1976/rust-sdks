@@ -43,6 +43,7 @@ pub struct RtcError {
 }
 
 pub mod audio_frame;
+pub mod audio_processor;
 pub mod audio_source;
 pub mod audio_stream;
 pub mod audio_track;
@@ -63,6 +64,7 @@ pub mod session_description;
 pub mod stats;
 pub mod video_codec;
 pub mod video_frame;
+pub mod video_processor;
 pub mod video_source;
 pub mod video_stream;
 pub mod video_track;

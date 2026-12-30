@@ -48,5 +48,8 @@ mod platform_audio;
 pub use platform_audio::*;
 
 pub use plugin::*;
+pub use libwebrtc::{
+    audio_processor::AudioTrackProcessor, video_processor::VideoTrackProcessor,
+};
 
 mod utils;

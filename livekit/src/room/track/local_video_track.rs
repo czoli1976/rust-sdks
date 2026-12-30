@@ -246,6 +246,21 @@ impl LocalVideoTrack {
         self.source.clone()
     }
 
+    /// Attach, replace, or remove a custom video frame processor on this track.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_processor(&self, processor: Option<Box<dyn VideoTrackProcessor>>) {
+        let RtcVideoSource::Native(ref native) = self.source else {
+            return;
+        };
+        native.set_processor(processor);
+    }
+
+    /// Remove any attached video frame processor from this track.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn clear_processor(&self) {
+        self.set_processor(None);
+    }
+
     /// Returns a stream of native local video publish-pipeline timing events.
     ///
     /// Multiple concurrent subscriptions are supported; each call returns an

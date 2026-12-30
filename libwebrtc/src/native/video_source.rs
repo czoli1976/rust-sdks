@@ -21,12 +21,14 @@ use std::{
 };
 
 use cxx::SharedPtr;
+use parking_lot::Mutex;
 use tokio::time::interval;
 use webrtc_sys::{video_frame as vf_sys, video_frame::ffi::VideoRotation, video_track as vt_sys};
 
 use crate::{
     native::packet_trailer::PacketTrailerHandler,
-    video_frame::{EncodedVideoFrame, I420Buffer, VideoBuffer, VideoFrame},
+    video_frame::{EncodedVideoFrame, I420Buffer, NV12Buffer, VideoBuffer, VideoFrame},
+    video_processor::VideoTrackProcessor,
     video_source::{EncodedRateControl, VideoResolution},
 };
 
@@ -42,10 +44,16 @@ impl From<VideoResolution> for vt_sys::ffi::VideoResolution {
     }
 }
 
+struct VideoProcessorSlot {
+    processor: Box<dyn VideoTrackProcessor>,
+    dims: Option<(u32, u32)>,
+}
+
 #[derive(Clone)]
 pub struct NativeVideoSource {
     sys_handle: SharedPtr<vt_sys::ffi::VideoTrackSource>,
     captured_frames: Arc<AtomicUsize>,
+    processor: Arc<Mutex<Option<VideoProcessorSlot>>>,
 }
 
 fn keepalive_should_continue(captured_frames: &Weak<AtomicUsize>) -> bool {
@@ -122,6 +130,7 @@ impl NativeVideoSource {
                 is_screencast,
             ),
             captured_frames: Arc::new(AtomicUsize::new(0)),
+            processor: Arc::new(Mutex::new(None)),
         };
 
         if raw_keepalive {
@@ -138,29 +147,286 @@ impl NativeVideoSource {
         self.sys_handle.clone()
     }
 
+    /// Attach, replace, or remove a frame processor on this video source.
+    ///
+    /// Any previously attached processor has [`VideoTrackProcessor::destroy`] called
+    /// after releasing the internal lock.
+    pub fn set_processor(&self, processor: Option<Box<dyn VideoTrackProcessor>>) {
+        let old = {
+            let mut guard = self.processor.lock();
+            let prev = guard.take();
+            if let Some(p) = processor {
+                *guard = Some(VideoProcessorSlot { processor: p, dims: None });
+            }
+            prev
+        };
+        if let Some(mut slot) = old {
+            slot.processor.destroy();
+        }
+    }
+
+    /// Remove any attached frame processor.
+    pub fn clear_processor(&self) {
+        self.set_processor(None);
+    }
+
     /// Returns `false` if the frame was dropped by the adapter (e.g. due to
     /// resolution/frame-rate adaptation) instead of being forwarded.
     pub fn capture_frame<T: AsRef<dyn VideoBuffer>>(&self, frame: &VideoFrame<T>) -> bool {
-        let mut builder = vf_sys::ffi::new_video_frame_builder();
-        builder.pin_mut().set_rotation(frame.rotation.into());
-        builder.pin_mut().set_video_frame_buffer(frame.buffer.as_ref().sys_handle());
-
         let capture_ts = if frame.timestamp_us == 0 {
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
             now.as_micros() as i64
         } else {
             frame.timestamp_us
         };
-        builder.pin_mut().set_timestamp_us(capture_ts);
 
-        let (has_trailer, user_ts, fid, user_data) = match &frame.frame_metadata {
-            Some(meta) => (
-                true,
-                meta.user_timestamp.unwrap_or(0),
-                meta.frame_id.unwrap_or(0),
-                meta.user_data.clone().unwrap_or_default(),
-            ),
-            None => (false, 0, 0, Vec::new()),
+        let mut builder = vf_sys::ffi::new_video_frame_builder();
+
+        enum ProcessedOut {
+            I420(VideoFrame<I420Buffer>),
+            Nv12(VideoFrame<NV12Buffer>),
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            Native(VideoFrame<crate::video_frame::native::NativeBuffer>),
+        }
+
+        let processed_frame = {
+            let mut guard = self.processor.lock();
+            if let Some(slot) = guard.as_mut() {
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                let cvpb_native = if slot.processor.supports_cv_pixel_buffer() {
+                    frame
+                        .buffer
+                        .as_ref()
+                        .as_native()
+                        .filter(|n| !n.get_cv_pixel_buffer().is_null())
+                } else {
+                    None
+                };
+                #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+                let cvpb_native: Option<&crate::video_frame::native::NativeBuffer> = None;
+
+                if let Some(native) = cvpb_native {
+                    #[cfg(any(target_os = "macos", target_os = "ios"))]
+                    {
+                        let dims = (native.width(), native.height());
+                        let init_ok = if slot.dims != Some(dims) {
+                            match slot.processor.init(dims.0, dims.1) {
+                                Ok(()) => {
+                                    slot.dims = Some(dims);
+                                    true
+                                }
+                                Err(e) => {
+                                    log::warn!("video track processor init failed: {e}");
+                                    false
+                                }
+                            }
+                        } else {
+                            true
+                        };
+                        if init_ok {
+                            let input = VideoFrame {
+                                rotation: frame.rotation,
+                                timestamp_us: capture_ts,
+                                buffer: native,
+                                frame_metadata: frame.frame_metadata.clone(),
+                            };
+                            match slot.processor.process_cv_pixel_buffer(input) {
+                                Ok(Some(out)) => Some(ProcessedOut::Native(out)),
+                                Ok(None) => None,
+                                Err(e) => {
+                                    log::warn!("video track processor cvpb failed: {e}");
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+                    {
+                        let _ = native;
+                        None
+                    }
+                } else if slot.processor.supports_nv12() {
+                    if let Some(nv12) = frame.buffer.as_ref().as_nv12() {
+                        let dims = (nv12.width(), nv12.height());
+                        let init_ok = if slot.dims != Some(dims) {
+                            match slot.processor.init(dims.0, dims.1) {
+                                Ok(()) => {
+                                    slot.dims = Some(dims);
+                                    true
+                                }
+                                Err(e) => {
+                                    log::warn!("video track processor init failed: {e}");
+                                    false
+                                }
+                            }
+                        } else {
+                            true
+                        };
+                        if init_ok {
+                            let input = VideoFrame {
+                                rotation: frame.rotation,
+                                timestamp_us: capture_ts,
+                                buffer: nv12,
+                                frame_metadata: frame.frame_metadata.clone(),
+                            };
+                            match slot.processor.process_nv12(input) {
+                                Ok(Some(out)) => Some(ProcessedOut::Nv12(out)),
+                                Ok(None) => None,
+                                Err(e) => {
+                                    log::warn!("video track processor nv12 failed: {e}");
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        let i420 = frame.buffer.as_ref().to_i420();
+                        let dims = (i420.width(), i420.height());
+                        let init_ok = if slot.dims != Some(dims) {
+                            match slot.processor.init(dims.0, dims.1) {
+                                Ok(()) => {
+                                    slot.dims = Some(dims);
+                                    true
+                                }
+                                Err(e) => {
+                                    log::warn!("video track processor init failed: {e}");
+                                    false
+                                }
+                            }
+                        } else {
+                            true
+                        };
+                        if init_ok {
+                            let input = VideoFrame {
+                                rotation: frame.rotation,
+                                timestamp_us: capture_ts,
+                                buffer: i420,
+                                frame_metadata: frame.frame_metadata.clone(),
+                            };
+                            match slot.processor.process(input) {
+                                Ok(out) => Some(ProcessedOut::I420(out)),
+                                Err(e) => {
+                                    log::warn!("video track processor failed: {e}");
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                } else {
+                    let i420 = frame.buffer.as_ref().to_i420();
+                    let dims = (i420.width(), i420.height());
+                    let init_ok = if slot.dims != Some(dims) {
+                        match slot.processor.init(dims.0, dims.1) {
+                            Ok(()) => {
+                                slot.dims = Some(dims);
+                                true
+                            }
+                            Err(e) => {
+                                log::warn!("video track processor init failed: {e}");
+                                false
+                            }
+                        }
+                    } else {
+                        true
+                    };
+                    if init_ok {
+                        let input = VideoFrame {
+                            rotation: frame.rotation,
+                            timestamp_us: capture_ts,
+                            buffer: i420,
+                            frame_metadata: frame.frame_metadata.clone(),
+                        };
+                        match slot.processor.process(input) {
+                            Ok(out) => Some(ProcessedOut::I420(out)),
+                            Err(e) => {
+                                log::warn!("video track processor failed: {e}");
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        };
+
+        let (has_trailer, user_ts, fid, user_data) = match processed_frame {
+            Some(ProcessedOut::I420(ref out)) => {
+                builder.pin_mut().set_rotation(out.rotation.into());
+                builder.pin_mut().set_video_frame_buffer(out.buffer.as_ref().sys_handle());
+                builder.pin_mut().set_timestamp_us(if out.timestamp_us == 0 {
+                    capture_ts
+                } else {
+                    out.timestamp_us
+                });
+                match &out.frame_metadata {
+                    Some(meta) => (
+                        true,
+                        meta.user_timestamp.unwrap_or(0),
+                        meta.frame_id.unwrap_or(0),
+                        meta.user_data.clone().unwrap_or_default(),
+                    ),
+                    None => (false, 0, 0, Vec::new()),
+                }
+            }
+            Some(ProcessedOut::Nv12(ref out)) => {
+                builder.pin_mut().set_rotation(out.rotation.into());
+                builder.pin_mut().set_video_frame_buffer(out.buffer.as_ref().sys_handle());
+                builder.pin_mut().set_timestamp_us(if out.timestamp_us == 0 {
+                    capture_ts
+                } else {
+                    out.timestamp_us
+                });
+                match &out.frame_metadata {
+                    Some(meta) => (
+                        true,
+                        meta.user_timestamp.unwrap_or(0),
+                        meta.frame_id.unwrap_or(0),
+                        meta.user_data.clone().unwrap_or_default(),
+                    ),
+                    None => (false, 0, 0, Vec::new()),
+                }
+            }
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            Some(ProcessedOut::Native(ref out)) => {
+                builder.pin_mut().set_rotation(out.rotation.into());
+                builder.pin_mut().set_video_frame_buffer(out.buffer.as_ref().sys_handle());
+                builder.pin_mut().set_timestamp_us(if out.timestamp_us == 0 {
+                    capture_ts
+                } else {
+                    out.timestamp_us
+                });
+                match &out.frame_metadata {
+                    Some(meta) => (
+                        true,
+                        meta.user_timestamp.unwrap_or(0),
+                        meta.frame_id.unwrap_or(0),
+                        meta.user_data.clone().unwrap_or_default(),
+                    ),
+                    None => (false, 0, 0, Vec::new()),
+                }
+            }
+            None => {
+                builder.pin_mut().set_rotation(frame.rotation.into());
+                builder.pin_mut().set_video_frame_buffer(frame.buffer.as_ref().sys_handle());
+                builder.pin_mut().set_timestamp_us(capture_ts);
+                match &frame.frame_metadata {
+                    Some(meta) => (
+                        true,
+                        meta.user_timestamp.unwrap_or(0),
+                        meta.frame_id.unwrap_or(0),
+                        meta.user_data.clone().unwrap_or_default(),
+                    ),
+                    None => (false, 0, 0, Vec::new()),
+                }
+            }
         };
 
         self.captured_frames.fetch_add(1, Ordering::Relaxed);
@@ -311,5 +577,118 @@ mod tests {
             .await
             .expect("keepalive task retained its resources after the source was dropped")
             .expect("keepalive task panicked");
+    }
+
+    #[tokio::test]
+    async fn video_processor_runs_and_reinitializes_on_resize() {
+        use parking_lot::Mutex;
+        use crate::video_frame::{I420Buffer, VideoFrame, VideoRotation};
+        use crate::video_processor::VideoTrackProcessor;
+
+        struct TestProc {
+            inits: Arc<Mutex<Vec<(u32, u32)>>>,
+            destroyed: Arc<AtomicUsize>,
+        }
+        impl VideoTrackProcessor for TestProc {
+            fn init(&mut self, w: u32, h: u32) -> Result<(), String> {
+                self.inits.lock().push((w, h));
+                Ok(())
+            }
+            fn process(
+                &mut self,
+                mut frame: VideoFrame<I420Buffer>,
+            ) -> Result<VideoFrame<I420Buffer>, String> {
+                let (y, _, _) = frame.buffer.data_mut();
+                y.fill(200);
+                Ok(frame)
+            }
+            fn destroy(&mut self) {
+                self.destroyed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let inits = Arc::new(Mutex::new(Vec::new()));
+        let destroyed = Arc::new(AtomicUsize::new(0));
+        let source = NativeVideoSource::new_inner(VideoResolution { width: 16, height: 16 }, false, false);
+        source.set_processor(Some(Box::new(TestProc {
+            inits: inits.clone(),
+            destroyed: destroyed.clone(),
+        })));
+
+        let f1 = VideoFrame {
+            rotation: VideoRotation::VideoRotation0,
+            timestamp_us: 1,
+            buffer: I420Buffer::new_black(16, 16),
+            frame_metadata: None,
+        };
+        source.capture_frame(&f1);
+        let f2 = VideoFrame {
+            rotation: VideoRotation::VideoRotation0,
+            timestamp_us: 2,
+            buffer: I420Buffer::new_black(32, 24),
+            frame_metadata: None,
+        };
+        source.capture_frame(&f2);
+        source.clear_processor();
+
+        assert_eq!(*inits.lock(), vec![(16, 16), (32, 24)]);
+        assert_eq!(destroyed.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn nv12_processor_runs_without_i420_conversion() {
+        use crate::video_frame::{I420Buffer, NV12Buffer, VideoBuffer, VideoFrame, VideoRotation};
+        use crate::video_processor::VideoTrackProcessor;
+
+        struct Nv12Proc {
+            nv12_calls: Arc<AtomicUsize>,
+            i420_calls: Arc<AtomicUsize>,
+        }
+        impl VideoTrackProcessor for Nv12Proc {
+            fn supports_nv12(&self) -> bool {
+                true
+            }
+            fn process_nv12(
+                &mut self,
+                frame: VideoFrame<&NV12Buffer>,
+            ) -> Result<Option<VideoFrame<NV12Buffer>>, String> {
+                self.nv12_calls.fetch_add(1, Ordering::Relaxed);
+                let out = NV12Buffer::new(frame.buffer.width(), frame.buffer.height());
+                Ok(Some(VideoFrame {
+                    rotation: frame.rotation,
+                    timestamp_us: frame.timestamp_us,
+                    frame_metadata: frame.frame_metadata,
+                    buffer: out,
+                }))
+            }
+            fn process(
+                &mut self,
+                frame: VideoFrame<I420Buffer>,
+            ) -> Result<VideoFrame<I420Buffer>, String> {
+                self.i420_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(frame)
+            }
+        }
+
+        let nv12_calls = Arc::new(AtomicUsize::new(0));
+        let i420_calls = Arc::new(AtomicUsize::new(0));
+        let source =
+            NativeVideoSource::new_inner(VideoResolution { width: 16, height: 16 }, false, false);
+        source.set_processor(Some(Box::new(Nv12Proc {
+            nv12_calls: nv12_calls.clone(),
+            i420_calls: i420_calls.clone(),
+        })));
+
+        let f = VideoFrame {
+            rotation: VideoRotation::VideoRotation0,
+            timestamp_us: 1,
+            buffer: NV12Buffer::new(16, 16),
+            frame_metadata: None,
+        };
+        source.capture_frame(&f);
+        source.clear_processor();
+
+        assert_eq!(nv12_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(i420_calls.load(Ordering::Relaxed), 0);
     }
 }
