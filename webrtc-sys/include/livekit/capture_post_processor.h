@@ -37,6 +37,8 @@ extern "C" {
 void lk_set_capture_post_processor_callbacks(CapturePostProcessInitFn init_fn,
                                              CapturePostProcessFn process_fn);
 void lk_clear_capture_post_processor_callbacks();
+// Number of processors alive in the process, for lifecycle tests.
+size_t lk_live_capture_post_processors();
 }
 
 std::unique_ptr<webrtc::CustomProcessing> create_capture_post_processor();

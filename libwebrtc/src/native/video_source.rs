@@ -21,12 +21,12 @@ use std::{
 };
 
 use cxx::SharedPtr;
-use parking_lot::Mutex;
 use tokio::time::interval;
 use webrtc_sys::{video_frame as vf_sys, video_frame::ffi::VideoRotation, video_track as vt_sys};
 
 use crate::{
     native::packet_trailer::PacketTrailerHandler,
+    processor_cell::{ensure_init, Detach, ProcessorCell},
     video_frame::{EncodedVideoFrame, I420Buffer, NV12Buffer, VideoBuffer, VideoFrame},
     video_processor::VideoTrackProcessor,
     video_source::{EncodedRateControl, VideoResolution},
@@ -49,11 +49,24 @@ struct VideoProcessorSlot {
     dims: Option<(u32, u32)>,
 }
 
+impl VideoProcessorSlot {
+    fn ensure_init(&mut self, dims: (u32, u32)) -> bool {
+        let Self { processor, dims: current } = self;
+        ensure_init(current, dims, || processor.init(dims.0, dims.1))
+    }
+}
+
+impl Detach for VideoProcessorSlot {
+    fn detach(&mut self) {
+        self.processor.destroy();
+    }
+}
+
 #[derive(Clone)]
 pub struct NativeVideoSource {
     sys_handle: SharedPtr<vt_sys::ffi::VideoTrackSource>,
     captured_frames: Arc<AtomicUsize>,
-    processor: Arc<Mutex<Option<VideoProcessorSlot>>>,
+    processor: Arc<ProcessorCell<VideoProcessorSlot>>,
 }
 
 fn keepalive_should_continue(captured_frames: &Weak<AtomicUsize>) -> bool {
@@ -130,7 +143,7 @@ impl NativeVideoSource {
                 is_screencast,
             ),
             captured_frames: Arc::new(AtomicUsize::new(0)),
-            processor: Arc::new(Mutex::new(None)),
+            processor: Arc::new(ProcessorCell::new()),
         };
 
         if raw_keepalive {
@@ -151,18 +164,12 @@ impl NativeVideoSource {
     ///
     /// Any previously attached processor has [`VideoTrackProcessor::destroy`] called
     /// after releasing the internal lock.
+    ///
+    /// The processor may call this from its own callbacks; the change then takes effect
+    /// when the callback returns. A call from another thread waits for a running callback.
     pub fn set_processor(&self, processor: Option<Box<dyn VideoTrackProcessor>>) {
-        let old = {
-            let mut guard = self.processor.lock();
-            let prev = guard.take();
-            if let Some(p) = processor {
-                *guard = Some(VideoProcessorSlot { processor: p, dims: None });
-            }
-            prev
-        };
-        if let Some(mut slot) = old {
-            slot.processor.destroy();
-        }
+        self.processor
+            .replace(processor.map(|processor| VideoProcessorSlot { processor, dims: None }));
     }
 
     /// Remove any attached frame processor.
@@ -189,16 +196,12 @@ impl NativeVideoSource {
             Native(VideoFrame<crate::video_frame::native::NativeBuffer>),
         }
 
-        let processed_frame = {
-            let mut guard = self.processor.lock();
-            if let Some(slot) = guard.as_mut() {
+        let processed_frame = self
+            .processor
+            .run(|slot, is_attached| {
                 #[cfg(any(target_os = "macos", target_os = "ios"))]
                 let cvpb_native = if slot.processor.supports_cv_pixel_buffer() {
-                    frame
-                        .buffer
-                        .as_ref()
-                        .as_native()
-                        .filter(|n| !n.get_cv_pixel_buffer().is_null())
+                    frame.buffer.as_ref().as_native().filter(|n| !n.get_cv_pixel_buffer().is_null())
                 } else {
                     None
                 };
@@ -209,20 +212,7 @@ impl NativeVideoSource {
                     #[cfg(any(target_os = "macos", target_os = "ios"))]
                     {
                         let dims = (native.width(), native.height());
-                        let init_ok = if slot.dims != Some(dims) {
-                            match slot.processor.init(dims.0, dims.1) {
-                                Ok(()) => {
-                                    slot.dims = Some(dims);
-                                    true
-                                }
-                                Err(e) => {
-                                    log::warn!("video track processor init failed: {e}");
-                                    false
-                                }
-                            }
-                        } else {
-                            true
-                        };
+                        let init_ok = slot.ensure_init(dims) && is_attached();
                         if init_ok {
                             let input = VideoFrame {
                                 rotation: frame.rotation,
@@ -250,20 +240,7 @@ impl NativeVideoSource {
                 } else if slot.processor.supports_nv12() {
                     if let Some(nv12) = frame.buffer.as_ref().as_nv12() {
                         let dims = (nv12.width(), nv12.height());
-                        let init_ok = if slot.dims != Some(dims) {
-                            match slot.processor.init(dims.0, dims.1) {
-                                Ok(()) => {
-                                    slot.dims = Some(dims);
-                                    true
-                                }
-                                Err(e) => {
-                                    log::warn!("video track processor init failed: {e}");
-                                    false
-                                }
-                            }
-                        } else {
-                            true
-                        };
+                        let init_ok = slot.ensure_init(dims) && is_attached();
                         if init_ok {
                             let input = VideoFrame {
                                 rotation: frame.rotation,
@@ -285,20 +262,7 @@ impl NativeVideoSource {
                     } else {
                         let i420 = frame.buffer.as_ref().to_i420();
                         let dims = (i420.width(), i420.height());
-                        let init_ok = if slot.dims != Some(dims) {
-                            match slot.processor.init(dims.0, dims.1) {
-                                Ok(()) => {
-                                    slot.dims = Some(dims);
-                                    true
-                                }
-                                Err(e) => {
-                                    log::warn!("video track processor init failed: {e}");
-                                    false
-                                }
-                            }
-                        } else {
-                            true
-                        };
+                        let init_ok = slot.ensure_init(dims) && is_attached();
                         if init_ok {
                             let input = VideoFrame {
                                 rotation: frame.rotation,
@@ -320,20 +284,7 @@ impl NativeVideoSource {
                 } else {
                     let i420 = frame.buffer.as_ref().to_i420();
                     let dims = (i420.width(), i420.height());
-                    let init_ok = if slot.dims != Some(dims) {
-                        match slot.processor.init(dims.0, dims.1) {
-                            Ok(()) => {
-                                slot.dims = Some(dims);
-                                true
-                            }
-                            Err(e) => {
-                                log::warn!("video track processor init failed: {e}");
-                                false
-                            }
-                        }
-                    } else {
-                        true
-                    };
+                    let init_ok = slot.ensure_init(dims) && is_attached();
                     if init_ok {
                         let input = VideoFrame {
                             rotation: frame.rotation,
@@ -352,10 +303,8 @@ impl NativeVideoSource {
                         None
                     }
                 }
-            } else {
-                None
-            }
-        };
+            })
+            .flatten();
 
         let (has_trailer, user_ts, fid, user_data) = match processed_frame {
             Some(ProcessedOut::I420(ref out)) => {
@@ -516,11 +465,13 @@ impl NativeVideoSource {
 mod tests {
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Weak,
     };
     use std::time::Duration;
 
     use super::{keepalive_should_continue, raw_keepalive_task, NativeVideoSource};
+    use crate::video_frame::{I420Buffer, VideoFrame, VideoRotation};
+    use crate::video_processor::VideoTrackProcessor;
     use crate::video_source::VideoResolution;
 
     #[test]
@@ -582,8 +533,6 @@ mod tests {
     #[tokio::test]
     async fn video_processor_runs_and_reinitializes_on_resize() {
         use parking_lot::Mutex;
-        use crate::video_frame::{I420Buffer, VideoFrame, VideoRotation};
-        use crate::video_processor::VideoTrackProcessor;
 
         struct TestProc {
             inits: Arc<Mutex<Vec<(u32, u32)>>>,
@@ -609,7 +558,8 @@ mod tests {
 
         let inits = Arc::new(Mutex::new(Vec::new()));
         let destroyed = Arc::new(AtomicUsize::new(0));
-        let source = NativeVideoSource::new_inner(VideoResolution { width: 16, height: 16 }, false, false);
+        let source =
+            NativeVideoSource::new_inner(VideoResolution { width: 16, height: 16 }, false, false);
         source.set_processor(Some(Box::new(TestProc {
             inits: inits.clone(),
             destroyed: destroyed.clone(),
@@ -637,8 +587,7 @@ mod tests {
 
     #[tokio::test]
     async fn nv12_processor_runs_without_i420_conversion() {
-        use crate::video_frame::{I420Buffer, NV12Buffer, VideoBuffer, VideoFrame, VideoRotation};
-        use crate::video_processor::VideoTrackProcessor;
+        use crate::video_frame::{NV12Buffer, VideoBuffer};
 
         struct Nv12Proc {
             nv12_calls: Arc<AtomicUsize>,
@@ -690,5 +639,119 @@ mod tests {
 
         assert_eq!(nv12_calls.load(Ordering::Relaxed), 1);
         assert_eq!(i420_calls.load(Ordering::Relaxed), 0);
+    }
+
+    fn frame(width: u32, height: u32) -> VideoFrame<I420Buffer> {
+        VideoFrame {
+            rotation: VideoRotation::VideoRotation0,
+            timestamp_us: 1,
+            buffer: I420Buffer::new_black(width, height),
+            frame_metadata: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn video_processor_can_replace_and_remove_itself() {
+        use parking_lot::Mutex;
+
+        struct Proc {
+            name: &'static str,
+            log: Arc<Mutex<Vec<String>>>,
+            source: Weak<NativeVideoSource>,
+        }
+        impl VideoTrackProcessor for Proc {
+            fn init(&mut self, _width: u32, _height: u32) -> Result<(), String> {
+                self.log.lock().push(format!("{} init", self.name));
+                if self.name == "third" {
+                    self.source.upgrade().unwrap().clear_processor();
+                }
+                Ok(())
+            }
+            fn process(
+                &mut self,
+                frame: VideoFrame<I420Buffer>,
+            ) -> Result<VideoFrame<I420Buffer>, String> {
+                self.log.lock().push(format!("{} process", self.name));
+                let next = if self.name == "first" { "second" } else { "third" };
+                self.source.upgrade().unwrap().set_processor(Some(Box::new(Proc {
+                    name: next,
+                    log: self.log.clone(),
+                    source: self.source.clone(),
+                })));
+                Ok(frame)
+            }
+            fn destroy(&mut self) {
+                self.log.lock().push(format!("{} destroy", self.name));
+            }
+        }
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let source = Arc::new(NativeVideoSource::new_inner(
+            VideoResolution { width: 16, height: 16 },
+            false,
+            false,
+        ));
+        source.set_processor(Some(Box::new(Proc {
+            name: "first",
+            log: log.clone(),
+            source: Arc::downgrade(&source),
+        })));
+        for _ in 0..4 {
+            source.capture_frame(&frame(16, 16));
+        }
+
+        assert_eq!(
+            *log.lock(),
+            [
+                "first init",
+                "first process",
+                "first destroy",
+                "second init",
+                "second process",
+                "second destroy",
+                "third init",
+                "third destroy",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_resize_forces_a_new_init() {
+        struct Proc {
+            ready: bool,
+            inits: Arc<AtomicUsize>,
+            processed: Arc<AtomicUsize>,
+        }
+        impl VideoTrackProcessor for Proc {
+            fn init(&mut self, width: u32, _height: u32) -> Result<(), String> {
+                self.inits.fetch_add(1, Ordering::Relaxed);
+                self.ready = width == 16;
+                self.ready.then_some(()).ok_or_else(|| "unsupported size".to_owned())
+            }
+            fn process(
+                &mut self,
+                frame: VideoFrame<I420Buffer>,
+            ) -> Result<VideoFrame<I420Buffer>, String> {
+                assert!(self.ready, "processed without a successful init");
+                self.processed.fetch_add(1, Ordering::Relaxed);
+                Ok(frame)
+            }
+        }
+
+        let inits = Arc::new(AtomicUsize::new(0));
+        let processed = Arc::new(AtomicUsize::new(0));
+        let source =
+            NativeVideoSource::new_inner(VideoResolution { width: 16, height: 16 }, false, false);
+        source.set_processor(Some(Box::new(Proc {
+            ready: false,
+            inits: inits.clone(),
+            processed: processed.clone(),
+        })));
+        source.capture_frame(&frame(16, 16));
+        source.capture_frame(&frame(32, 24));
+        source.capture_frame(&frame(16, 16));
+
+        assert_eq!(inits.load(Ordering::Relaxed), 3);
+        assert_eq!(processed.load(Ordering::Relaxed), 2);
     }
 }

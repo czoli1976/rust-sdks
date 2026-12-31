@@ -47,9 +47,7 @@ mod platform_audio;
 #[cfg(not(target_arch = "wasm32"))]
 pub use platform_audio::*;
 
+pub use libwebrtc::{audio_processor::AudioTrackProcessor, video_processor::VideoTrackProcessor};
 pub use plugin::*;
-pub use libwebrtc::{
-    audio_processor::AudioTrackProcessor, video_processor::VideoTrackProcessor,
-};
 
 mod utils;

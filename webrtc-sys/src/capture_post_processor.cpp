@@ -30,14 +30,15 @@ namespace {
 
 std::atomic<CapturePostProcessInitFn> g_init_fn{nullptr};
 std::atomic<CapturePostProcessFn> g_process_fn{nullptr};
+std::atomic<size_t> g_live_processors{0};
 
 constexpr float kInt16Scale = 32768.0f;
 constexpr float kInvInt16Scale = 1.0f / 32768.0f;
 
 class CapturePostProcessorProxy final : public webrtc::CustomProcessing {
  public:
-  CapturePostProcessorProxy() = default;
-  ~CapturePostProcessorProxy() override = default;
+  CapturePostProcessorProxy() { ++g_live_processors; }
+  ~CapturePostProcessorProxy() override { --g_live_processors; }
 
   void Initialize(int sample_rate_hz, int num_channels) override {
     sample_rate_hz_ = sample_rate_hz;
@@ -113,6 +114,10 @@ void lk_set_capture_post_processor_callbacks(CapturePostProcessInitFn init_fn,
 void lk_clear_capture_post_processor_callbacks() {
   g_process_fn.store(nullptr, std::memory_order_release);
   g_init_fn.store(nullptr, std::memory_order_release);
+}
+
+size_t lk_live_capture_post_processors() {
+  return g_live_processors.load();
 }
 
 }  // extern "C"

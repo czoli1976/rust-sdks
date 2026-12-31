@@ -22,6 +22,7 @@ extern "C" {
         process_fn: Option<ProcessFn>,
     );
     fn lk_clear_capture_post_processor_callbacks();
+    fn lk_live_capture_post_processors() -> usize;
 }
 
 pub fn set_callbacks(init_fn: Option<InitFn>, process_fn: Option<ProcessFn>) {
@@ -30,4 +31,10 @@ pub fn set_callbacks(init_fn: Option<InitFn>, process_fn: Option<ProcessFn>) {
 
 pub fn clear_callbacks() {
     unsafe { lk_clear_capture_post_processor_callbacks() };
+}
+
+/// Number of native capture post-processors alive in the process, for lifecycle tests.
+#[doc(hidden)]
+pub fn live_processors() -> usize {
+    unsafe { lk_live_capture_post_processors() }
 }

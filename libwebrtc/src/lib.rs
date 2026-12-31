@@ -56,6 +56,8 @@ pub mod media_stream_track;
 pub mod peer_connection;
 pub mod peer_connection_factory;
 pub mod prelude;
+#[cfg(not(target_arch = "wasm32"))]
+mod processor_cell;
 pub mod rtp_parameters;
 pub mod rtp_receiver;
 pub mod rtp_sender;

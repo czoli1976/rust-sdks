@@ -20,7 +20,10 @@ use tokio::sync::oneshot;
 use webrtc_sys::audio_track as sys_at;
 
 use crate::{
-    audio_frame::AudioFrame, audio_processor::AudioTrackProcessor, audio_source::AudioSourceOptions,
+    audio_frame::AudioFrame,
+    audio_processor::AudioTrackProcessor,
+    audio_source::AudioSourceOptions,
+    processor_cell::{ensure_init, Detach, ProcessorCell},
     RtcError, RtcErrorType,
 };
 
@@ -28,7 +31,19 @@ struct AudioProcessorSlot {
     processor: Box<dyn AudioTrackProcessor>,
     format: Option<(u32, u32)>,
     f32_buf: Vec<f32>,
-    i16_buf: Vec<i16>,
+}
+
+impl AudioProcessorSlot {
+    fn ensure_init(&mut self, format: (u32, u32)) -> bool {
+        let Self { processor, format: current, .. } = self;
+        ensure_init(current, format, || processor.init(format.0, format.1))
+    }
+}
+
+impl Detach for AudioProcessorSlot {
+    fn detach(&mut self) {
+        self.processor.destroy();
+    }
 }
 
 #[derive(Clone)]
@@ -37,7 +52,9 @@ pub struct NativeAudioSource {
     sample_rate: u32,
     num_channels: u32,
     queue_size_samples: u32,
-    processor: Arc<Mutex<Option<AudioProcessorSlot>>>,
+    processor: Arc<ProcessorCell<AudioProcessorSlot>>,
+    /// Captured samples that do not fill a 10 ms block yet, waiting for the processor.
+    pending: Arc<Mutex<Vec<i16>>>,
 }
 
 impl NativeAudioSource {
@@ -81,7 +98,8 @@ impl NativeAudioSource {
             sample_rate,
             num_channels,
             queue_size_samples,
-            processor: Arc::new(Mutex::new(None)),
+            processor: Arc::new(ProcessorCell::new()),
+            pending: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -106,27 +124,23 @@ impl NativeAudioSource {
     }
 
     pub fn clear_buffer(&self) {
+        self.pending.lock().clear();
         self.sys_handle.clear_buffer();
     }
 
     /// Attach, replace, or remove an audio processor on this source.
+    ///
+    /// The processor gets 10 ms blocks. On a buffered source, samples that do not fill a block
+    /// are held until a later capture completes it.
+    ///
+    /// The processor may call this from its own callbacks; the change then takes effect
+    /// when the callback returns. A call from another thread waits for a running callback.
     pub fn set_processor(&self, processor: Option<Box<dyn AudioTrackProcessor>>) {
-        let old = {
-            let mut guard = self.processor.lock();
-            let prev = guard.take();
-            if let Some(p) = processor {
-                *guard = Some(AudioProcessorSlot {
-                    processor: p,
-                    format: None,
-                    f32_buf: Vec::new(),
-                    i16_buf: Vec::new(),
-                });
-            }
-            prev
-        };
-        if let Some(mut slot) = old {
-            slot.processor.destroy();
-        }
+        self.processor.replace(processor.map(|processor| AudioProcessorSlot {
+            processor,
+            format: None,
+            f32_buf: Vec::new(),
+        }));
     }
 
     /// Remove any attached audio processor.
@@ -134,37 +148,47 @@ impl NativeAudioSource {
         self.set_processor(None);
     }
 
+    /// Runs the attached processor over `input` in 10 ms blocks.
+    ///
+    /// Returns the samples to deliver, or `None` to deliver `input` as is. Samples that do not
+    /// fill a block are kept for the next call, so the result can be shorter than `input`, or
+    /// empty. Once no processor is attached, kept samples are delivered ahead of `input`.
     fn maybe_process(&self, input: &[i16]) -> Option<Vec<i16>> {
-        let mut guard = self.processor.lock();
-        let slot = guard.as_mut()?;
         let format = (self.sample_rate, self.num_channels);
-        if slot.format != Some(format) {
-            if let Err(e) = slot.processor.init(format.0, format.1) {
-                log::warn!("audio track processor init failed: {e}");
+        let block_len = ((self.sample_rate / 100) * self.num_channels) as usize;
+
+        // Concurrent captures must not interleave their blocks. `pending` itself is not locked
+        // while the processor runs, as the processor may call `clear_buffer`.
+        let _hold = self.processor.hold();
+        let mut samples = std::mem::take(&mut *self.pending.lock());
+        if block_len == 0 || !self.processor.is_ready() {
+            if samples.is_empty() {
                 return None;
             }
-            slot.format = Some(format);
+            samples.extend_from_slice(input);
+            return Some(samples);
         }
-        let chunk_len = ((self.sample_rate / 100) * self.num_channels) as usize;
-        if chunk_len == 0 || input.len() % chunk_len != 0 {
-            return None;
+
+        samples.extend_from_slice(input);
+        let rest = samples.split_off(samples.len() - samples.len() % block_len);
+        for block in samples.chunks_exact_mut(block_len) {
+            self.processor.run(|slot, is_attached| {
+                if !slot.ensure_init(format) || !is_attached() {
+                    return;
+                }
+                slot.f32_buf.clear();
+                slot.f32_buf.extend(block.iter().map(|&s| s as f32 * (1.0 / 32768.0)));
+                if let Err(e) = slot.processor.process_f32(&mut slot.f32_buf) {
+                    log::warn!("audio track processor error: {e}");
+                    return;
+                }
+                for (dst, &s) in block.iter_mut().zip(&slot.f32_buf) {
+                    *dst = (s * 32768.0).clamp(-32768.0, 32767.0) as i16;
+                }
+            });
         }
-        slot.f32_buf.resize(chunk_len, 0.0);
-        slot.i16_buf.clear();
-        slot.i16_buf.reserve(input.len());
-        for chunk in input.chunks_exact(chunk_len) {
-            for (dst, &s) in slot.f32_buf.iter_mut().zip(chunk.iter()) {
-                *dst = s as f32 * (1.0 / 32768.0);
-            }
-            if let Err(e) = slot.processor.process_f32(&mut slot.f32_buf) {
-                log::warn!("audio track processor error: {e}");
-                return None;
-            }
-            for &s in &slot.f32_buf {
-                slot.i16_buf.push((s * 32768.0).clamp(-32768.0, 32767.0) as i16);
-            }
-        }
-        Some(slot.i16_buf.clone())
+        *self.pending.lock() = rest;
+        Some(samples)
     }
 
     pub async fn capture_frame(&self, frame: &AudioFrame<'_>) -> Result<(), RtcError> {
@@ -175,20 +199,17 @@ impl NativeAudioSource {
             });
         }
 
-        let processed = self.maybe_process(frame.data.as_ref());
-        let data_slice: &[i16] = processed.as_deref().unwrap_or_else(|| frame.data.as_ref());
-
         // Fast path: no buffering
         if self.queue_size_samples == 0 {
             // frame size must be 10ms for fast path
             let expected_frames_per_ch = (self.sample_rate / 100) as usize;
-            if data_slice.len() % (self.num_channels as usize) != 0 {
+            if frame.data.len() % (self.num_channels as usize) != 0 {
                 return Err(RtcError {
                     error_type: RtcErrorType::InvalidState,
                     message: "frame.data length not divisible by channel count".to_owned(),
                 });
             }
-            let nb_frames = data_slice.len() / (self.num_channels as usize);
+            let nb_frames = frame.data.len() / (self.num_channels as usize);
             if nb_frames != expected_frames_per_ch {
                 return Err(RtcError {
                     error_type: RtcErrorType::InvalidState,
@@ -198,6 +219,9 @@ impl NativeAudioSource {
                     ),
                 });
             }
+
+            let processed = self.maybe_process(frame.data.as_ref());
+            let data_slice: &[i16] = processed.as_deref().unwrap_or_else(|| frame.data.as_ref());
 
             // Define a no-op callback for fast path (queue_size_ms=0)
             // This is safer than passing null, which can cause UB in release mode optimizations
@@ -228,6 +252,9 @@ impl NativeAudioSource {
         }
 
         // Buffered path.
+        let processed = self.maybe_process(frame.data.as_ref());
+        let data_slice: &[i16] = processed.as_deref().unwrap_or_else(|| frame.data.as_ref());
+
         extern "C" fn lk_audio_source_complete(userdata: *const sys_at::SourceContext) {
             let tx = unsafe { Box::from_raw(userdata as *mut oneshot::Sender<()>) };
             let _ = tx.send(());
@@ -291,11 +318,13 @@ mod tests {
         pin::pin,
         sync::{
             atomic::{AtomicUsize, Ordering},
-            Arc,
+            Arc, Weak,
         },
         task::{Context, Poll, Waker},
         time::Duration,
     };
+
+    use parking_lot::Mutex;
 
     use super::NativeAudioSource;
     use crate::{
@@ -368,5 +397,94 @@ mod tests {
 
         src.clear_processor();
         assert_eq!(destroyed.load(Ordering::Relaxed), 1);
+    }
+
+    /// Negates every sample, and optionally removes itself during its first callback.
+    struct Negate {
+        blocks: Arc<Mutex<Vec<usize>>>,
+        remove_from: Option<Weak<NativeAudioSource>>,
+    }
+    impl AudioTrackProcessor for Negate {
+        fn process_f32(&mut self, samples: &mut [f32]) -> Result<(), String> {
+            self.blocks.lock().push(samples.len());
+            samples.iter_mut().for_each(|s| *s = -*s);
+            if let Some(source) = self.remove_from.take() {
+                source.upgrade().unwrap().clear_processor();
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn partial_blocks_wait_for_the_processor() {
+        let blocks = Arc::new(Mutex::new(Vec::new()));
+        let src = NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 100);
+        src.set_processor(Some(Box::new(Negate { blocks: blocks.clone(), remove_from: None })));
+
+        // Lengths that never line up with 480-sample blocks on their own.
+        let input: Vec<i16> = (1..=2_640).collect();
+        let mut output = Vec::new();
+        let mut rest = input.as_slice();
+        for len in [240, 240, 720, 1_440] {
+            let (frame, tail) = rest.split_at(len);
+            output.extend(src.maybe_process(frame).unwrap());
+            rest = tail;
+        }
+        let expected: Vec<i16> = input[..2_400].iter().map(|s| -s).collect();
+        assert_eq!(output, expected);
+        assert_eq!(*blocks.lock(), [480; 5]);
+
+        // Without a processor, the kept samples go out first and nothing is held back.
+        src.clear_processor();
+        let output = src.maybe_process(&[7; 240]).unwrap();
+        assert_eq!(output[..240], input[2_400..]);
+        assert_eq!(output[240..], [7; 240]);
+        assert!(src.maybe_process(&[7; 240]).is_none());
+    }
+
+    #[test]
+    fn clear_buffer_drops_partial_blocks() {
+        let blocks = Arc::new(Mutex::new(Vec::new()));
+        let src = NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 100);
+        src.set_processor(Some(Box::new(Negate { blocks, remove_from: None })));
+
+        assert!(src.maybe_process(&[1; 240]).unwrap().is_empty());
+        src.clear_buffer();
+        assert_eq!(src.maybe_process(&[2; 480]).unwrap(), [-2; 480]);
+    }
+
+    #[tokio::test]
+    async fn short_frames_are_accepted_by_a_buffered_source() {
+        let blocks = Arc::new(Mutex::new(Vec::new()));
+        let src = NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 100);
+        src.set_processor(Some(Box::new(Negate { blocks: blocks.clone(), remove_from: None })));
+
+        for _ in 0..4 {
+            let frame = AudioFrame {
+                data: vec![1i16; 240].into(),
+                sample_rate: 48_000,
+                num_channels: 1,
+                samples_per_channel: 240,
+            };
+            src.capture_frame(&frame).await.unwrap();
+        }
+        assert_eq!(*blocks.lock(), [480; 2]);
+    }
+
+    #[test]
+    fn audio_processor_can_remove_itself() {
+        let blocks = Arc::new(Mutex::new(Vec::new()));
+        let src = Arc::new(NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 100));
+        src.set_processor(Some(Box::new(Negate {
+            blocks: blocks.clone(),
+            remove_from: Some(Arc::downgrade(&src)),
+        })));
+
+        // The block it was removed in is still processed, the next one is not.
+        let output = src.maybe_process(&[1; 960]).unwrap();
+        assert_eq!(output[..480], [-1; 480]);
+        assert_eq!(output[480..], [1; 480]);
+        assert_eq!(*blocks.lock(), [480]);
+        assert!(src.maybe_process(&[1; 480]).is_none());
     }
 }

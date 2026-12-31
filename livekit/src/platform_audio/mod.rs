@@ -289,6 +289,7 @@ pub struct PlayoutDeviceInfo {
 }
 
 use lazy_static::lazy_static;
+use libwebrtc::audio_processor::{capture_post::CaptureProcessorOwner, AudioTrackProcessor};
 use parking_lot::Mutex;
 
 use crate::rtc_engine::lk_runtime::LkRuntime;
@@ -310,6 +311,8 @@ lazy_static! {
 /// When the last PlatformAudio is dropped, the Platform ADM is released.
 struct PlatformAdmHandle {
     runtime: Arc<LkRuntime>,
+    /// Dropped after the ADM is released, which removes the capture processor.
+    capture_processor: CaptureProcessorOwner,
 }
 
 impl Drop for PlatformAdmHandle {
@@ -489,7 +492,10 @@ impl PlatformAudio {
             playout_count
         );
 
-        let handle = Arc::new(PlatformAdmHandle { runtime });
+        let handle = Arc::new(PlatformAdmHandle {
+            runtime,
+            capture_processor: CaptureProcessorOwner::new(),
+        });
         *handle_ref = Arc::downgrade(&handle);
 
         let audio = Self { handle };
@@ -524,6 +530,24 @@ impl PlatformAudio {
     /// ```
     pub fn rtc_source(&self) -> RtcAudioSource {
         RtcAudioSource::Device
+    }
+
+    /// Install, replace, or remove (with `None`) the processor for captured microphone audio.
+    ///
+    /// WebRTC processes the microphone signal once, after echo cancellation, and hands the result
+    /// to every device track. The processor is therefore shared by all device tracks and by all
+    /// `PlatformAudio` instances. It is removed when the last instance is dropped, so a processor
+    /// must not keep a `PlatformAudio` alive itself.
+    ///
+    /// The processor may call this from its own callbacks; the change then takes effect when the
+    /// callback returns. A call from another thread waits for a running callback.
+    pub fn set_capture_processor(&self, processor: Option<Box<dyn AudioTrackProcessor>>) {
+        self.handle.capture_processor.set_processor(processor);
+    }
+
+    /// Remove the processor for captured microphone audio.
+    pub fn clear_capture_processor(&self) {
+        self.set_capture_processor(None);
     }
 
     // =========================================================================
