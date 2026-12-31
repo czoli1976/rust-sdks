@@ -789,14 +789,16 @@ mod tests {
             NativeVideoSource::new_inner(VideoResolution { width: 16, height: 16 }, false, false);
         for nv12 in [false, true] {
             source.set_processor(Some(Box::new(Proc { nv12 })));
-            let forwarded = source.capture_frame(&VideoFrame {
+            source.capture_frame(&VideoFrame {
                 rotation: VideoRotation::VideoRotation0,
                 timestamp_us: 1,
                 buffer: NativeBuffer::unconvertible(16, 16),
                 frame_metadata: None,
             });
-            assert!(forwarded);
         }
+        // Counted when a frame goes on to WebRTC. The return value of `capture_frame` is no help
+        // here: without a sink, WebRTC wants no frames.
+        assert_eq!(source.captured_frames.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]
