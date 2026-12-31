@@ -60,6 +60,6 @@ pub trait VideoTrackProcessor: Send + Sync + 'static {
     /// Transform an I420 frame and return the processed frame.
     fn process(&mut self, frame: VideoFrame<I420Buffer>) -> Result<VideoFrame<I420Buffer>, String>;
 
-    /// Called when the processor is detached or replaced.
+    /// Called when the processor is removed or replaced, or its source is dropped.
     fn destroy(&mut self) {}
 }

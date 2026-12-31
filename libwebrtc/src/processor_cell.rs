@@ -34,7 +34,7 @@ pub(crate) struct State<T> {
 /// the callback takes effect once it returns. The lock is reentrant, so such a call never waits for
 /// itself. Other threads do wait for a running callback: when [`ProcessorCell::replace`] returns to
 /// them, the old processor is no longer running.
-pub(crate) struct ProcessorCell<T>(ReentrantMutex<RefCell<State<T>>>);
+pub(crate) struct ProcessorCell<T: Detach>(ReentrantMutex<RefCell<State<T>>>);
 
 impl<T: Detach> ProcessorCell<T> {
     pub(crate) const fn new() -> Self {
@@ -103,6 +103,14 @@ impl<T: Detach> ProcessorCell<T> {
     }
 }
 
+impl<T: Detach> Drop for ProcessorCell<T> {
+    fn drop(&mut self) {
+        if let Some(mut value) = self.0.get_mut().get_mut().slot.take() {
+            value.detach();
+        }
+    }
+}
+
 /// Initializes a processor for `wanted` unless `current` says it already is.
 ///
 /// `current` is cleared first: a failed `init` may have released what the previous format needed,
@@ -130,12 +138,9 @@ pub(crate) fn ensure_init<F: Copy + PartialEq>(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        sync::{
-            atomic::{AtomicBool, Ordering},
-            mpsc, Arc,
-        },
-        time::Duration,
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
     };
 
     use super::*;
@@ -153,19 +158,28 @@ mod tests {
         let cell = ProcessorCell::new();
         cell.replace(Some(Value(finished.clone())));
         let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
 
         std::thread::scope(|scope| {
-            scope.spawn(|| {
+            // Moved in, so that a failed assertion below also releases the callback.
+            let release_tx = release_tx;
+            let cell = &cell;
+            scope.spawn(move || {
                 cell.run(|value, _| {
                     started_tx.send(()).unwrap();
-                    std::thread::sleep(Duration::from_millis(50));
+                    let _ = release_rx.recv();
                     value.0.store(true, Ordering::SeqCst);
                 })
             });
             started_rx.recv().unwrap();
             assert!(cell.try_run(|_, _| ()).is_none());
-            cell.replace(None);
-            assert!(finished.load(Ordering::SeqCst));
+
+            let replacing = scope.spawn(|| {
+                cell.replace(None);
+                assert!(finished.load(Ordering::SeqCst));
+            });
+            release_tx.send(()).unwrap();
+            replacing.join().unwrap();
         });
         assert!(!cell.is_ready());
     }

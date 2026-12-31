@@ -27,7 +27,7 @@ pub trait AudioTrackProcessor: Send + Sync + 'static {
     /// Process one 10 ms frame of interleaved `f32` samples in `[-1.0, 1.0]` in-place.
     fn process_f32(&mut self, samples: &mut [f32]) -> Result<(), String>;
 
-    /// Called when the processor is detached or replaced.
+    /// Called when the processor is removed or replaced, or its source is dropped.
     fn destroy(&mut self) {}
 }
 

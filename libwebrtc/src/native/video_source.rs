@@ -69,6 +69,17 @@ pub struct NativeVideoSource {
     processor: Arc<ProcessorCell<VideoProcessorSlot>>,
 }
 
+/// Converts a captured buffer for a processor, or returns `None` if that fails, e.g. because a DMA
+/// buffer cannot be mapped.
+fn convert_to_i420(buffer: &dyn VideoBuffer) -> Option<I420Buffer> {
+    let i420 = buffer.to_i420();
+    if i420.handle.is_null() {
+        log::warn!("video track processor skipped: I420 conversion failed");
+        return None;
+    }
+    Some(i420)
+}
+
 fn keepalive_should_continue(captured_frames: &Weak<AtomicUsize>) -> bool {
     captured_frames
         .upgrade()
@@ -260,7 +271,7 @@ impl NativeVideoSource {
                             None
                         }
                     } else {
-                        let i420 = frame.buffer.as_ref().to_i420();
+                        let i420 = convert_to_i420(frame.buffer.as_ref())?;
                         let dims = (i420.width(), i420.height());
                         let init_ok = slot.ensure_init(dims) && is_attached();
                         if init_ok {
@@ -282,7 +293,7 @@ impl NativeVideoSource {
                         }
                     }
                 } else {
-                    let i420 = frame.buffer.as_ref().to_i420();
+                    let i420 = convert_to_i420(frame.buffer.as_ref())?;
                     let dims = (i420.width(), i420.height());
                     let init_ok = slot.ensure_init(dims) && is_attached();
                     if init_ok {
@@ -753,5 +764,64 @@ mod tests {
 
         assert_eq!(inits.load(Ordering::Relaxed), 3);
         assert_eq!(processed.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn failed_conversion_forwards_the_original_frame() {
+        use crate::imp::video_frame::NativeBuffer;
+
+        struct Proc {
+            nv12: bool,
+        }
+        impl VideoTrackProcessor for Proc {
+            fn supports_nv12(&self) -> bool {
+                self.nv12
+            }
+            fn process(
+                &mut self,
+                _frame: VideoFrame<I420Buffer>,
+            ) -> Result<VideoFrame<I420Buffer>, String> {
+                panic!("there is no converted frame to process");
+            }
+        }
+
+        let source =
+            NativeVideoSource::new_inner(VideoResolution { width: 16, height: 16 }, false, false);
+        for nv12 in [false, true] {
+            source.set_processor(Some(Box::new(Proc { nv12 })));
+            let forwarded = source.capture_frame(&VideoFrame {
+                rotation: VideoRotation::VideoRotation0,
+                timestamp_us: 1,
+                buffer: NativeBuffer::unconvertible(16, 16),
+                frame_metadata: None,
+            });
+            assert!(forwarded);
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_the_last_source_destroys_its_processor() {
+        struct Proc(Arc<AtomicUsize>);
+        impl VideoTrackProcessor for Proc {
+            fn process(
+                &mut self,
+                frame: VideoFrame<I420Buffer>,
+            ) -> Result<VideoFrame<I420Buffer>, String> {
+                Ok(frame)
+            }
+            fn destroy(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let destroyed = Arc::new(AtomicUsize::new(0));
+        let source =
+            NativeVideoSource::new_inner(VideoResolution { width: 16, height: 16 }, false, false);
+        source.set_processor(Some(Box::new(Proc(destroyed.clone()))));
+        let clone = source.clone();
+        drop(source);
+        assert_eq!(destroyed.load(Ordering::Relaxed), 0);
+        drop(clone);
+        assert_eq!(destroyed.load(Ordering::Relaxed), 1);
     }
 }

@@ -184,6 +184,21 @@ impl NativeBuffer {
         }
     }
 
+    /// A buffer whose I420 conversion fails: its DMA buffer does not exist.
+    #[cfg(test)]
+    pub(crate) fn unconvertible(width: u32, height: u32) -> vf::native::NativeBuffer {
+        vf::native::NativeBuffer {
+            handle: NativeBuffer {
+                sys_handle: vfb_sys::ffi::new_native_buffer_from_dmabuf(
+                    -1,
+                    width as i32,
+                    height as i32,
+                    0,
+                ),
+            },
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub fn get_dmabuf_fd(&self) -> Option<vf::native::DmaBufFileDescriptor> {
         let fd = vfb_sys::ffi::native_buffer_to_dmabuf_fd(&self.sys_handle);
@@ -219,6 +234,11 @@ impl NativeBuffer {
 }
 
 impl I420Buffer {
+    /// Whether this is the result of a failed conversion. Such a buffer must not be used.
+    pub(crate) fn is_null(&self) -> bool {
+        self.sys_handle.is_null()
+    }
+
     pub fn new(
         width: u32,
         height: u32,

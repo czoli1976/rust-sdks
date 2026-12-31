@@ -46,6 +46,14 @@ impl Detach for AudioProcessorSlot {
     }
 }
 
+/// Captured samples that do not fill a 10 ms block yet, waiting for the processor.
+#[derive(Default)]
+struct Pending {
+    samples: Vec<i16>,
+    /// Number of `clear_buffer` calls, to notice one made while the samples are being processed.
+    clears: u64,
+}
+
 #[derive(Clone)]
 pub struct NativeAudioSource {
     sys_handle: SharedPtr<sys_at::ffi::AudioTrackSource>,
@@ -53,8 +61,7 @@ pub struct NativeAudioSource {
     num_channels: u32,
     queue_size_samples: u32,
     processor: Arc<ProcessorCell<AudioProcessorSlot>>,
-    /// Captured samples that do not fill a 10 ms block yet, waiting for the processor.
-    pending: Arc<Mutex<Vec<i16>>>,
+    pending: Arc<Mutex<Pending>>,
 }
 
 impl NativeAudioSource {
@@ -99,7 +106,7 @@ impl NativeAudioSource {
             num_channels,
             queue_size_samples,
             processor: Arc::new(ProcessorCell::new()),
-            pending: Arc::new(Mutex::new(Vec::new())),
+            pending: Arc::default(),
         }
     }
 
@@ -124,7 +131,11 @@ impl NativeAudioSource {
     }
 
     pub fn clear_buffer(&self) {
-        self.pending.lock().clear();
+        {
+            let mut pending = self.pending.lock();
+            pending.samples.clear();
+            pending.clears += 1;
+        }
         self.sys_handle.clear_buffer();
     }
 
@@ -160,7 +171,10 @@ impl NativeAudioSource {
         // Concurrent captures must not interleave their blocks. `pending` itself is not locked
         // while the processor runs, as the processor may call `clear_buffer`.
         let _hold = self.processor.hold();
-        let mut samples = std::mem::take(&mut *self.pending.lock());
+        let (mut samples, clears) = {
+            let mut pending = self.pending.lock();
+            (std::mem::take(&mut pending.samples), pending.clears)
+        };
         if block_len == 0 || !self.processor.is_ready() {
             if samples.is_empty() {
                 return None;
@@ -187,7 +201,10 @@ impl NativeAudioSource {
                 }
             });
         }
-        *self.pending.lock() = rest;
+        let mut pending = self.pending.lock();
+        if pending.clears == clears {
+            pending.samples = rest;
+        }
         Some(samples)
     }
 
@@ -451,6 +468,25 @@ mod tests {
         assert!(src.maybe_process(&[1; 240]).unwrap().is_empty());
         src.clear_buffer();
         assert_eq!(src.maybe_process(&[2; 480]).unwrap(), [-2; 480]);
+    }
+
+    #[test]
+    fn clear_buffer_from_the_processor_drops_partial_blocks() {
+        struct Clear(Weak<NativeAudioSource>);
+        impl AudioTrackProcessor for Clear {
+            fn process_f32(&mut self, _samples: &mut [f32]) -> Result<(), String> {
+                self.0.upgrade().unwrap().clear_buffer();
+                Ok(())
+            }
+        }
+
+        let src = Arc::new(NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 100));
+        src.set_processor(Some(Box::new(Clear(Arc::downgrade(&src)))));
+
+        assert_eq!(src.maybe_process(&[1; 720]).unwrap(), [1; 480]);
+        // The 240 samples left over from the first call are gone.
+        assert!(src.maybe_process(&[2; 240]).unwrap().is_empty());
+        assert_eq!(src.maybe_process(&[2; 240]).unwrap(), [2; 480]);
     }
 
     #[tokio::test]
