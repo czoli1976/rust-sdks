@@ -161,7 +161,8 @@ int main() {
   webrtc::VideoCodec partial = codec;
   partial.width = 1;
   partial.height = 1;
-  encoder.InitEncode(&partial, settings);
+  if (encoder.InitEncode(&partial, settings) == WEBRTC_VIDEO_CODEC_OK)
+    return 14;  // partial-init path was not exercised
   encoder.Release();
   if (!ResourcesNearBaseline(baseline_threads, baseline_fds) ||
       encoder.Encode(probe, nullptr) != WEBRTC_VIDEO_CODEC_UNINITIALIZED)
