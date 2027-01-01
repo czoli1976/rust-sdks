@@ -147,6 +147,43 @@ impl LocalAudioTrack {
         self.source.clone()
     }
 
+    /// Attach, replace, or remove a custom audio processor on this track.
+    ///
+    /// The processor runs inside `NativeAudioSource::capture_frame`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AudioError::OperationFailed`] for a `RtcAudioSource::Device` track. All device
+    /// tracks share one microphone signal, so its processor is set with
+    /// [`PlatformAudio::set_capture_processor`] instead.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_processor(
+        &self,
+        processor: Option<Box<dyn AudioTrackProcessor>>,
+    ) -> AudioResult<()> {
+        match &self.source {
+            RtcAudioSource::Native(native) => {
+                native.set_processor(processor);
+                Ok(())
+            }
+            #[allow(unreachable_patterns)]
+            _ => Err(AudioError::OperationFailed(
+                "device tracks share one processor, use PlatformAudio::set_capture_processor"
+                    .to_owned(),
+            )),
+        }
+    }
+
+    /// Remove any attached audio processor from this track.
+    ///
+    /// # Errors
+    ///
+    /// Fails like [`LocalAudioTrack::set_processor`] for a `RtcAudioSource::Device` track.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn clear_processor(&self) -> AudioResult<()> {
+        self.set_processor(None)
+    }
+
     pub fn is_remote(&self) -> bool {
         false
     }
@@ -189,5 +226,15 @@ mod tests {
         let source = NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 100);
         let track = LocalAudioTrack::create_audio_track("audio", RtcAudioSource::Native(source));
         assert!(Arc::ptr_eq(&track._runtime, &LkRuntime::instance()));
+    }
+
+    #[test]
+    fn device_track_does_not_take_a_processor() {
+        let device = LocalAudioTrack::create_audio_track("mic", RtcAudioSource::Device);
+        assert!(device.set_processor(None).is_err());
+
+        let source = NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 100);
+        let native = LocalAudioTrack::create_audio_track("audio", RtcAudioSource::Native(source));
+        assert!(native.set_processor(None).is_ok());
     }
 }

@@ -195,6 +195,19 @@ pub mod native {
             self.handle.capture_frame(frame).await
         }
 
+        /// Attach, replace, or remove a custom audio processor on this source.
+        pub fn set_processor(
+            &self,
+            processor: Option<Box<dyn crate::audio_processor::AudioTrackProcessor>>,
+        ) {
+            self.handle.set_processor(processor);
+        }
+
+        /// Remove any attached custom audio processor from this source.
+        pub fn clear_processor(&self) {
+            self.handle.clear_processor();
+        }
+
         pub fn set_audio_options(&self, options: AudioSourceOptions) {
             self.handle.set_audio_options(options)
         }

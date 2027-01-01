@@ -49,6 +49,10 @@ pub mod ffi {
             high_pass_filter_enabled: bool,
             noise_suppression_enabled: bool,
         ) -> UniquePtr<AudioProcessingModule>;
+
+        /// For tests: an APM that only runs the capture post-processor callbacks.
+        #[doc(hidden)]
+        fn create_apm_with_capture_post_processor() -> UniquePtr<AudioProcessingModule>;
     }
 }
 

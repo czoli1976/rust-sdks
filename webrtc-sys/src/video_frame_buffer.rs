@@ -49,6 +49,8 @@ pub mod ffi {
         fn width(self: &VideoFrameBuffer) -> u32;
         fn height(self: &VideoFrameBuffer) -> u32;
 
+        /// Null if the conversion fails, e.g. when a DMA buffer cannot be mapped.
+        ///
         /// # SAFETY
         /// If the buffer type is I420, the buffer must be cloned before
         unsafe fn to_i420(self: &VideoFrameBuffer) -> UniquePtr<I420Buffer>;

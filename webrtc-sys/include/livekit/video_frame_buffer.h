@@ -65,6 +65,7 @@ class VideoFrameBuffer {
   unsigned int width() const;
   unsigned int height() const;
 
+  // Null if the conversion fails, e.g. when a DMA buffer cannot be mapped.
   std::unique_ptr<I420Buffer> to_i420() const;
 
   // Requires ownership

@@ -21,13 +21,20 @@
 
 #include <iostream>
 #include <memory>
+#include <utility>
+
+#include "livekit/capture_post_processor.h"
 
 namespace livekit_ffi {
 
 AudioProcessingModule::AudioProcessingModule(
-    const AudioProcessingConfig& config) {
-  apm_ = webrtc::BuiltinAudioProcessingBuilder()
-             .Build(webrtc::CreateEnvironment());
+    const AudioProcessingConfig& config,
+    std::unique_ptr<webrtc::CustomProcessing> capture_post_processor) {
+  webrtc::BuiltinAudioProcessingBuilder builder;
+  if (capture_post_processor) {
+    builder.SetCapturePostProcessing(std::move(capture_post_processor));
+  }
+  apm_ = builder.Build(webrtc::CreateEnvironment());
 
   apm_->ApplyConfig(config.ToWebrtcConfig());
   apm_->Initialize();
@@ -68,6 +75,12 @@ std::unique_ptr<AudioProcessingModule> create_apm(
   config.high_pass_filter_enabled = high_pass_filter_enabled;
   config.noise_suppression_enabled = noise_suppression_enabled;
   return std::make_unique<AudioProcessingModule>(config);
+}
+
+std::unique_ptr<AudioProcessingModule>
+create_apm_with_capture_post_processor() {
+  return std::make_unique<AudioProcessingModule>(
+      AudioProcessingConfig{}, create_capture_post_processor());
 }
 
 }  // namespace livekit_ffi

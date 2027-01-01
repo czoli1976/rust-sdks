@@ -45,7 +45,10 @@ struct AudioProcessingConfig {
 
 class AudioProcessingModule {
  public:
-  AudioProcessingModule(const AudioProcessingConfig& config);
+  AudioProcessingModule(
+      const AudioProcessingConfig& config,
+      std::unique_ptr<webrtc::CustomProcessing> capture_post_processor =
+          nullptr);
 
   int process_stream(const int16_t* src,
                      size_t src_len,
@@ -72,5 +75,10 @@ std::unique_ptr<AudioProcessingModule> create_apm(
     bool gain_controller_enabled,
     bool high_pass_filter_enabled,
     bool noise_suppression_enabled);
+
+// Creates an APM that only runs the capture post-processor callbacks, set up
+// like the one of PeerConnectionFactory. Lets tests drive them without a
+// microphone.
+std::unique_ptr<AudioProcessingModule> create_apm_with_capture_post_processor();
 
 }  // namespace livekit_ffi
