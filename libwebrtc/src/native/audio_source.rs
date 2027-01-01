@@ -197,6 +197,14 @@ impl NativeAudioSource {
         Some((samples, rest))
     }
 
+    /// Keeps an unprocessed trailing block with the processed samples for direct capture.
+    fn maybe_process_direct(&self, input: &[i16]) -> Option<Vec<i16>> {
+        self.maybe_process(Vec::new(), input).map(|(mut samples, mut rest)| {
+            samples.append(&mut rest);
+            samples
+        })
+    }
+
     /// Stages partial samples until native accepts the blocks that consume or precede them.
     async fn capture_buffered(
         &self,
@@ -223,11 +231,12 @@ impl NativeAudioSource {
             }
             completion = Some(submit(chunk)?);
             // The previously accepted prefix is shorter than one chunk and has now been
-            // submitted. Do not restore it if a later chunk fails.
+            // submitted. Stage the new tail before awaiting another chunk so cancellation
+            // cannot leave pending samples out of sync with the accepted capture.
             if index == 0 {
                 let mut pending = self.pending.lock();
                 if pending.clears == clears {
-                    pending.samples.clear();
+                    pending.samples.clone_from(&rest);
                 }
             }
         }
@@ -274,9 +283,8 @@ impl NativeAudioSource {
                 });
             }
 
-            let processed = self.maybe_process(Vec::new(), frame.data.as_ref());
-            let data_slice =
-                processed.as_ref().map_or(frame.data.as_ref(), |(samples, _)| samples.as_slice());
+            let processed = self.maybe_process_direct(frame.data.as_ref());
+            let data_slice = processed.as_deref().unwrap_or(frame.data.as_ref());
 
             // Define a no-op callback for fast path (queue_size_ms=0)
             // This is safer than passing null, which can cause UB in release mode optimizations
@@ -425,6 +433,33 @@ mod tests {
         output
     }
 
+    /// A cancelled capture retains its tail once the first chunk that precedes it is accepted.
+    #[test]
+    fn cancelled_capture_keeps_the_pending_tail() {
+        let src = NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 10);
+        src.set_processor(Some(Box::new(Negate { blocks: Arc::default(), remove_from: None })));
+
+        let input = [1; 1_080];
+        let (complete, rx) = oneshot::channel();
+        let mut rx = Some(rx);
+        let mut accepted = Vec::new();
+        let mut capture = Box::pin(src.capture_buffered(&input, |chunk| {
+            accepted.extend_from_slice(chunk);
+            Ok(rx.take().unwrap())
+        }));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(capture.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(accepted, [-1; 480]);
+        assert_eq!(src.pending.lock().samples, [1; 120]);
+        drop(capture);
+        drop(complete);
+
+        let output = capture_samples(&src, &[2; 360]);
+        assert_eq!(output[..120], [-1; 120]);
+        assert_eq!(output[120..], [-2; 360]);
+        assert!(src.pending.lock().samples.is_empty());
+    }
+
     /// Simulates native rejecting a submission while another capture waits for completion.
     #[test]
     fn rejected_capture_keeps_only_the_accepted_raw_prefix() {
@@ -494,6 +529,16 @@ mod tests {
         assert_eq!(submissions, 2);
         assert_eq!(capture_samples(&src, &[3; 480]), [-3; 480]);
         assert!(src.pending.lock().samples.is_empty());
+    }
+
+    #[test]
+    fn direct_processing_preserves_a_trailing_partial_block() {
+        let src = NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 0);
+        src.set_processor(Some(Box::new(Negate { blocks: Arc::default(), remove_from: None })));
+
+        let output = src.maybe_process_direct(&[1; 481]).unwrap();
+        assert_eq!(&output[..480], &[-1; 480]);
+        assert_eq!(output[480], 1);
     }
 
     #[test]
