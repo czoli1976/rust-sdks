@@ -43,14 +43,14 @@ class CapturePostProcessorProxy final : public webrtc::CustomProcessing {
   void Initialize(int sample_rate_hz, int num_channels) override {
     sample_rate_hz_ = sample_rate_hz;
     num_channels_ = num_channels;
-    if (auto init = g_init_fn.load(std::memory_order_acquire)) {
+    if (auto init = g_init_fn.load()) {
       init(static_cast<int32_t>(sample_rate_hz),
            static_cast<int32_t>(num_channels));
     }
   }
 
   void Process(webrtc::AudioBuffer* audio) override {
-    auto process = g_process_fn.load(std::memory_order_acquire);
+    auto process = g_process_fn.load();
     if (!process || !audio) {
       return;
     }
@@ -107,13 +107,13 @@ extern "C" {
 
 void lk_set_capture_post_processor_callbacks(CapturePostProcessInitFn init_fn,
                                              CapturePostProcessFn process_fn) {
-  g_init_fn.store(init_fn, std::memory_order_release);
-  g_process_fn.store(process_fn, std::memory_order_release);
+  g_init_fn.store(init_fn);
+  g_process_fn.store(process_fn);
 }
 
 void lk_clear_capture_post_processor_callbacks() {
-  g_process_fn.store(nullptr, std::memory_order_release);
-  g_init_fn.store(nullptr, std::memory_order_release);
+  g_process_fn.store(nullptr);
+  g_init_fn.store(nullptr);
 }
 
 size_t lk_live_capture_post_processors() {

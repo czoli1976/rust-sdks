@@ -229,7 +229,21 @@ impl NativeAudioSource {
             if let Some(rx) = completion.take() {
                 let _ = rx.await;
             }
-            completion = Some(submit(chunk)?);
+            match submit(chunk) {
+                Ok(rx) => completion = Some(rx),
+                Err(e) => {
+                    // A later chunk can fail after the first submission already consumed the
+                    // accepted prefix. Drop this call's staged tail so a retry of the failed
+                    // input cannot replay or duplicate it.
+                    if index > 0 {
+                        let mut pending = self.pending.lock();
+                        if pending.clears == clears {
+                            pending.samples.clear();
+                        }
+                    }
+                    return Err(e);
+                }
+            }
             // The previously accepted prefix is shorter than one chunk and has now been
             // submitted. Stage the new tail before awaiting another chunk so cancellation
             // cannot leave pending samples out of sync with the accepted capture.
@@ -449,10 +463,10 @@ mod tests {
         }));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(capture.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(accepted, [-1; 480]);
-        assert_eq!(src.pending.lock().samples, [1; 120]);
         drop(capture);
         drop(complete);
+        assert_eq!(accepted, [-1; 480]);
+        assert_eq!(src.pending.lock().samples, [1; 120]);
 
         let output = capture_samples(&src, &[2; 360]);
         assert_eq!(output[..120], [-1; 120]);
