@@ -14,12 +14,75 @@
  * limitations under the License.
  */
 
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
 
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
+#if defined(__linux__) || defined(__APPLE__)
+#include <dirent.h>
+#endif
+
 #include "../src/av2/svt_av2_encoder.cpp"
+
+namespace {
+
+int CountDirEntries(const char* path) {
+  DIR* dir = opendir(path);
+  if (!dir)
+    return -1;
+  int count = 0;
+  while (dirent* entry = readdir(dir)) {
+    if (entry->d_name[0] == '.')
+      continue;
+    ++count;
+  }
+  closedir(dir);
+  return count;
+}
+
+int ThreadCount() {
+#if defined(__linux__)
+  return CountDirEntries("/proc/self/task");
+#elif defined(__APPLE__)
+  thread_act_array_t threads = nullptr;
+  mach_msg_type_number_t count = 0;
+  if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS)
+    return -1;
+  for (mach_msg_type_number_t i = 0; i < count; ++i)
+    mach_port_deallocate(mach_task_self(), threads[i]);
+  vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(threads),
+                count * sizeof(thread_t));
+  return static_cast<int>(count);
+#else
+  return -1;
+#endif
+}
+
+int FdCount() {
+#if defined(__linux__)
+  return CountDirEntries("/proc/self/fd");
+#elif defined(__APPLE__)
+  return CountDirEntries("/dev/fd");
+#else
+  return -1;
+#endif
+}
+
+// Runtime bookkeeping can leave a couple of extra threads or FDs; a leaked
+// encoder receiver or SVT pool grows well past that.
+bool ResourcesNearBaseline(int baseline_threads, int baseline_fds) {
+  const int threads = ThreadCount();
+  const int fds = FdCount();
+  return threads >= 0 && fds >= 0 && threads <= baseline_threads + 2 &&
+         fds <= baseline_fds + 8;
+}
+
+}  // namespace
 
 // Exercise the actual adapter, including receiver-thread callbacks and reuse.
 class Sink final : public webrtc::EncodedImageCallback {
@@ -32,10 +95,11 @@ class Sink final : public webrtc::EncodedImageCallback {
     changed.notify_all();
     return result;
   }
-  void OnFrameDropped(uint32_t, int spatial, bool end) override {
+  void OnFrameDropped(uint32_t timestamp, int spatial, bool end) override {
     std::lock_guard<std::mutex> lock(mutex);
     if (spatial != 0 || !end)
       std::abort();
+    last_dropped_timestamp = timestamp;
     ++dropped;
     changed.notify_all();
   }
@@ -47,10 +111,12 @@ class Sink final : public webrtc::EncodedImageCallback {
   void Reset() {
     std::lock_guard<std::mutex> lock(mutex);
     encoded = dropped = 0;
+    last_dropped_timestamp = 0;
   }
   std::mutex mutex;
   std::condition_variable changed;
   int encoded = 0, dropped = 0;
+  uint32_t last_dropped_timestamp = 0;
 };
 
 int main() {
@@ -71,6 +137,48 @@ int main() {
   std::memset(buffer->MutableDataU(), 128, 640 * 360);
   std::memset(buffer->MutableDataV(), 128, 640 * 360);
   encoder.RegisterEncodeCompleteCallback(&sink);
+  auto probe = webrtc::VideoFrame::Builder()
+                   .set_video_frame_buffer(buffer)
+                   .set_rtp_timestamp(1)
+                   .build();
+  int baseline_threads = ThreadCount();
+  int baseline_fds = FdCount();
+  if (baseline_threads < 0 || baseline_fds < 0)
+    return 11;
+
+  // Initialization failure: invalid parameters never start native resources.
+  webrtc::VideoCodec invalid = codec;
+  invalid.width = 0;
+  if (encoder.InitEncode(&invalid, settings) != WEBRTC_VIDEO_CODEC_ERR_PARAMETER)
+    return 12;
+  encoder.Release();
+  if (!ResourcesNearBaseline(baseline_threads, baseline_fds) ||
+      encoder.Encode(probe, nullptr) != WEBRTC_VIDEO_CODEC_UNINITIALIZED)
+    return 13;
+
+  // Partial initialization: 1x1 passes the adapter checks. If SVT rejects it
+  // after a handle exists, cleanup must still leave the adapter reusable.
+  webrtc::VideoCodec partial = codec;
+  partial.width = 1;
+  partial.height = 1;
+  encoder.InitEncode(&partial, settings);
+  encoder.Release();
+  if (!ResourcesNearBaseline(baseline_threads, baseline_fds) ||
+      encoder.Encode(probe, nullptr) != WEBRTC_VIDEO_CODEC_UNINITIALIZED)
+    return 15;
+  if (encoder.InitEncode(&codec, settings) != WEBRTC_VIDEO_CODEC_OK)
+    return 16;
+  encoder.Release();
+  if (!ResourcesNearBaseline(baseline_threads, baseline_fds) ||
+      encoder.Encode(probe, nullptr) != WEBRTC_VIDEO_CODEC_UNINITIALIZED)
+    return 17;
+  // First successful init can start process-wide runtime threads; later
+  // Release checks compare against that warmed baseline.
+  baseline_threads = ThreadCount();
+  baseline_fds = FdCount();
+  if (baseline_threads < 0 || baseline_fds < 0)
+    return 11;
+
   for (int cycle = 0; cycle < 3; ++cycle) {
     sink.Reset();
     if (encoder.InitEncode(&codec, settings) != WEBRTC_VIDEO_CODEC_OK)
@@ -83,7 +191,8 @@ int main() {
                        .build();
       int result = encoder.Encode(frame, nullptr);
       if (n == 1) {
-        if (result != WEBRTC_VIDEO_CODEC_NO_OUTPUT || sink.dropped != 1)
+        if (result != WEBRTC_VIDEO_CODEC_NO_OUTPUT || sink.dropped != 1 ||
+            sink.last_dropped_timestamp != 90000 + 1 * 3000)
           return 3;
       } else {
         if (result != WEBRTC_VIDEO_CODEC_OK || !sink.Wait(n == 0 ? 1 : n))
@@ -95,6 +204,9 @@ int main() {
     encoder.Release();
     if (sink.encoded != 11 || sink.dropped != 1)
       return 5;
+    if (!ResourcesNearBaseline(baseline_threads, baseline_fds) ||
+        encoder.Encode(probe, nullptr) != WEBRTC_VIDEO_CODEC_UNINITIALIZED)
+      return 18;
   }
   // A zero allocation pauses without submitting a reference; resume is live.
   sink.Reset();
@@ -125,8 +237,11 @@ int main() {
                    .set_video_frame_buffer(buffer)
                    .set_rtp_timestamp(123)
                    .build();
-  encoder.Encode(frame, nullptr);
+  if (encoder.Encode(frame, nullptr) != WEBRTC_VIDEO_CODEC_OK)
+    return 19;
   encoder.Release();
+  if (sink.encoded != 1)
+    return 20;
   sink.Reset();
   if (encoder.InitEncode(&codec, settings) != WEBRTC_VIDEO_CODEC_OK ||
       encoder.Encode(frame, nullptr) != WEBRTC_VIDEO_CODEC_OK || !sink.Wait(1))
