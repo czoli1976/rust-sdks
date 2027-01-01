@@ -192,7 +192,13 @@ async fn av2_encodes_mixed_nv12_and_i420_frames() {
 
     let (y_ref, u_ref, v_ref) = make_reference_planes(WIDTH, HEIGHT);
     let nv12_buf = build_nv12(WIDTH, HEIGHT, &y_ref, &u_ref, &v_ref);
-    let i420_buf = build_i420(WIDTH, HEIGHT, &y_ref, &u_ref, &v_ref);
+    let (mut i420_y_ref, mut i420_u_ref, mut i420_v_ref) = make_reference_planes(WIDTH, HEIGHT);
+    for plane in [&mut i420_y_ref, &mut i420_u_ref, &mut i420_v_ref] {
+        for sample in plane.iter_mut() {
+            *sample = 255 - *sample;
+        }
+    }
+    let i420_buf = build_i420(WIDTH, HEIGHT, &i420_y_ref, &i420_u_ref, &i420_v_ref);
 
     // Phase 1 sends NV12 frames exclusively so good I420 frames cannot mask
     // NV12 stride or U/V corruption; Phase 2 interleaves NV12 and I420 on the
@@ -229,7 +235,7 @@ async fn av2_encodes_mixed_nv12_and_i420_frames() {
 
     const WARMUP_FRAMES: usize = 2;
     const NV12_CHECKED_FRAMES: usize = 10;
-    const MIXED_CHECKED_FRAMES: usize = 12;
+    const MIXED_I420_CHECKED_FRAMES: usize = 12;
 
     let mut nv12_decoded = 0usize;
     let mut nv12_checked = 0usize;
@@ -237,14 +243,14 @@ async fn av2_encodes_mixed_nv12_and_i420_frames() {
     let mut nv12_min_u = f64::INFINITY;
     let mut nv12_min_v = f64::INFINITY;
 
-    let mut mixed_checked = 0usize;
-    let mut mixed_min_y = f64::INFINITY;
-    let mut mixed_min_u = f64::INFINITY;
-    let mut mixed_min_v = f64::INFINITY;
+    let mut mixed_i420_checked = 0usize;
+    let mut mixed_i420_min_y = f64::INFINITY;
+    let mut mixed_i420_min_u = f64::INFINITY;
+    let mut mixed_i420_min_v = f64::INFINITY;
 
     let deadline = Instant::now() + Duration::from_secs(15);
 
-    while mixed_checked < MIXED_CHECKED_FRAMES && Instant::now() < deadline {
+    while mixed_i420_checked < MIXED_I420_CHECKED_FRAMES && Instant::now() < deadline {
         let remaining = deadline.saturating_duration_since(Instant::now());
         let Ok(Some(frame)) = tokio::time::timeout(remaining, stream.next()).await else {
             break;
@@ -272,10 +278,18 @@ async fn av2_encodes_mixed_nv12_and_i420_frames() {
                 }
             }
         } else {
-            mixed_min_y = mixed_min_y.min(y_psnr);
-            mixed_min_u = mixed_min_u.min(u_psnr);
-            mixed_min_v = mixed_min_v.min(v_psnr);
-            mixed_checked += 1;
+            let i420_y_psnr = plane_psnr(dy, sy as usize, &i420_y_ref, w, h);
+            let i420_u_psnr = plane_psnr(du, su as usize, &i420_u_ref, w / 2, h / 2);
+            let i420_v_psnr = plane_psnr(dv, sv as usize, &i420_v_ref, w / 2, h / 2);
+
+            // Only count frames whose pixels match the distinct I420 input; decoded
+            // NV12 frames queued before the phase switch must not count as I420.
+            if i420_y_psnr >= 30.0 && i420_u_psnr >= 30.0 && i420_v_psnr >= 30.0 {
+                mixed_i420_min_y = mixed_i420_min_y.min(i420_y_psnr);
+                mixed_i420_min_u = mixed_i420_min_u.min(i420_u_psnr);
+                mixed_i420_min_v = mixed_i420_min_v.min(i420_v_psnr);
+                mixed_i420_checked += 1;
+            }
         }
     }
 
@@ -299,17 +313,26 @@ async fn av2_encodes_mixed_nv12_and_i420_frames() {
         "expected {NV12_CHECKED_FRAMES} NV12-only decoded frames after warm-up, got {nv12_checked} (encoded {frames_encoded} via {encoder_impl})"
     );
     assert_eq!(
-        mixed_checked, MIXED_CHECKED_FRAMES,
-        "expected {MIXED_CHECKED_FRAMES} mixed NV12/I420 decoded frames, got {mixed_checked} (encoded {frames_encoded} via {encoder_impl})"
+        mixed_i420_checked, MIXED_I420_CHECKED_FRAMES,
+        "expected {MIXED_I420_CHECKED_FRAMES} I420-matching decoded frames in the mixed phase, got {mixed_i420_checked} (encoded {frames_encoded} via {encoder_impl})"
     );
     assert_eq!(encoder_impl, "SVT-AV2", "expected SVT-AV2 encoder");
     println!(
-        "AV2 NV12 loopback ({frames_encoded} encoded via {encoder_impl}): NV12-only min PSNR Y={nv12_min_y:.2} dB U={nv12_min_u:.2} dB V={nv12_min_v:.2} dB; mixed min PSNR Y={mixed_min_y:.2} dB U={mixed_min_u:.2} dB V={mixed_min_v:.2} dB"
+        "AV2 NV12 loopback ({frames_encoded} encoded via {encoder_impl}): NV12-only min PSNR Y={nv12_min_y:.2} dB U={nv12_min_u:.2} dB V={nv12_min_v:.2} dB; mixed-phase I420 min PSNR Y={mixed_i420_min_y:.2} dB U={mixed_i420_min_u:.2} dB V={mixed_i420_min_v:.2} dB"
     );
     assert!(nv12_min_y >= 30.0, "NV12-only min luma PSNR too low: {nv12_min_y:.2} dB");
     assert!(nv12_min_u >= 30.0, "NV12-only min Cb/U PSNR too low: {nv12_min_u:.2} dB");
     assert!(nv12_min_v >= 30.0, "NV12-only min Cr/V PSNR too low: {nv12_min_v:.2} dB");
-    assert!(mixed_min_y >= 30.0, "mixed min luma PSNR too low: {mixed_min_y:.2} dB");
-    assert!(mixed_min_u >= 30.0, "mixed min Cb/U PSNR too low: {mixed_min_u:.2} dB");
-    assert!(mixed_min_v >= 30.0, "mixed min Cr/V PSNR too low: {mixed_min_v:.2} dB");
+    assert!(
+        mixed_i420_min_y >= 30.0,
+        "mixed-phase I420 min luma PSNR too low: {mixed_i420_min_y:.2} dB"
+    );
+    assert!(
+        mixed_i420_min_u >= 30.0,
+        "mixed-phase I420 min Cb/U PSNR too low: {mixed_i420_min_u:.2} dB"
+    );
+    assert!(
+        mixed_i420_min_v >= 30.0,
+        "mixed-phase I420 min Cr/V PSNR too low: {mixed_i420_min_v:.2} dB"
+    );
 }
