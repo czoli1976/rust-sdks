@@ -133,6 +133,7 @@ class SvtAv2Encoder final : public webrtc::VideoEncoder {
       key_frame_due_ = true;
     }
     if (paused_) {
+      drop_next_frame_ = false;
       NotifyDropped(frame.rtp_timestamp());
       return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
     }
