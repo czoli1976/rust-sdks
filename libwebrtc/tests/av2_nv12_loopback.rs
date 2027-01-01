@@ -253,6 +253,7 @@ async fn av2_encodes_mixed_nv12_and_i420_frames() {
     let mut mixed_i420_min_y = f64::INFINITY;
     let mut mixed_i420_min_u = f64::INFINITY;
     let mut mixed_i420_min_v = f64::INFINITY;
+    let mut mixed_unmatched_checked = 0usize;
 
     let deadline = Instant::now() + Duration::from_secs(15);
 
@@ -294,16 +295,22 @@ async fn av2_encodes_mixed_nv12_and_i420_frames() {
             let nv12_score = y_psnr + u_psnr + v_psnr;
             let i420_score = i420_y_psnr + i420_u_psnr + i420_v_psnr;
 
-            if nv12_score > i420_score {
+            let nv12_matches = y_psnr >= 30.0 && u_psnr >= 30.0 && v_psnr >= 30.0;
+            let i420_matches =
+                i420_y_psnr >= 30.0 && i420_u_psnr >= 30.0 && i420_v_psnr >= 30.0;
+
+            if nv12_matches && (!i420_matches || nv12_score > i420_score) {
                 mixed_nv12_min_y = mixed_nv12_min_y.min(y_psnr);
                 mixed_nv12_min_u = mixed_nv12_min_u.min(u_psnr);
                 mixed_nv12_min_v = mixed_nv12_min_v.min(v_psnr);
                 mixed_nv12_checked += 1;
-            } else {
+            } else if i420_matches {
                 mixed_i420_min_y = mixed_i420_min_y.min(i420_y_psnr);
                 mixed_i420_min_u = mixed_i420_min_u.min(i420_u_psnr);
                 mixed_i420_min_v = mixed_i420_min_v.min(i420_v_psnr);
                 mixed_i420_checked += 1;
+            } else {
+                mixed_unmatched_checked += 1;
             }
         }
     }
@@ -323,6 +330,10 @@ async fn av2_encodes_mixed_nv12_and_i420_frames() {
     sender_pc.close();
     receiver_pc.close();
 
+    assert_eq!(
+        mixed_unmatched_checked, 0,
+        "expected every mixed-phase frame to match a reference at >=30 dB on each plane, got {mixed_unmatched_checked} unmatched frames"
+    );
     assert_eq!(
         nv12_checked, NV12_CHECKED_FRAMES,
         "expected {NV12_CHECKED_FRAMES} NV12-only decoded frames after warm-up, got {nv12_checked} (encoded {frames_encoded} via {encoder_impl})"

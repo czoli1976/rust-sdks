@@ -185,17 +185,16 @@ class SvtAv2Encoder final : public webrtc::VideoEncoder {
       }
       if (raw_buffer->type() == webrtc::VideoFrameBuffer::Type::kNV12) {
         const webrtc::NV12BufferInterface* nv12 = raw_buffer->GetNV12();
-        if (!nv12) {
-          return WEBRTC_VIDEO_CODEC_ENCODER_FAILURE;
+        if (nv12) {
+          picture.luma = const_cast<uint8_t*>(nv12->DataY());
+          picture.cb = const_cast<uint8_t*>(nv12->DataUV());
+          picture.cr = nullptr;
+          picture.y_stride = nv12->StrideY();
+          picture.cb_stride = nv12->StrideUV();
+          picture.cr_stride = 0;
+          input_flags = SVT_BUFFERFLAG_INPUT_NV12;
+          using_nv12 = true;
         }
-        picture.luma = const_cast<uint8_t*>(nv12->DataY());
-        picture.cb = const_cast<uint8_t*>(nv12->DataUV());
-        picture.cr = nullptr;
-        picture.y_stride = nv12->StrideY();
-        picture.cb_stride = nv12->StrideUV();
-        picture.cr_stride = 0;
-        input_flags = SVT_BUFFERFLAG_INPUT_NV12;
-        using_nv12 = true;
       }
     }
     if (!using_nv12)
