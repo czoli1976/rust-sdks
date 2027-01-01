@@ -231,26 +231,16 @@ impl NativeAudioSource {
             }
             match submit(chunk) {
                 Ok(rx) => completion = Some(rx),
-                Err(e) => {
-                    // A later chunk can fail after the first submission already consumed the
-                    // accepted prefix. Drop this call's staged tail so a retry of the failed
-                    // input cannot replay or duplicate it.
-                    if index > 0 {
-                        let mut pending = self.pending.lock();
-                        if pending.clears == clears {
-                            pending.samples.clear();
-                        }
-                    }
-                    return Err(e);
-                }
+                Err(e) => return Err(e),
             }
             // The previously accepted prefix is shorter than one chunk and has now been
-            // submitted. Stage the new tail before awaiting another chunk so cancellation
-            // cannot leave pending samples out of sync with the accepted capture.
+            // submitted. Clear it immediately, but do not stage the new tail until every
+            // preceding chunk has been submitted: cancellation while awaiting a later chunk
+            // must not retain a tail beyond audio that native never accepted.
             if index == 0 {
                 let mut pending = self.pending.lock();
                 if pending.clears == clears {
-                    pending.samples.clone_from(&rest);
+                    pending.samples.clear();
                 }
             }
         }
@@ -447,13 +437,14 @@ mod tests {
         output
     }
 
-    /// A cancelled capture retains its tail once the first chunk that precedes it is accepted.
+    /// A cancelled capture does not retain a tail beyond chunks native never accepted.
     #[test]
-    fn cancelled_capture_keeps_the_pending_tail() {
+    fn cancelled_capture_does_not_keep_the_unsubmitted_tail() {
         let src = NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 10);
         src.set_processor(Some(Box::new(Negate { blocks: Arc::default(), remove_from: None })));
+        assert!(capture_samples(&src, &[1; 240]).is_empty());
 
-        let input = [1; 1_080];
+        let input = [2; 1_080];
         let (complete, rx) = oneshot::channel();
         let mut rx = Some(rx);
         let mut accepted = Vec::new();
@@ -465,12 +456,13 @@ mod tests {
         assert!(capture.as_mut().poll(&mut cx).is_pending());
         drop(capture);
         drop(complete);
-        assert_eq!(accepted, [-1; 480]);
-        assert_eq!(src.pending.lock().samples, [1; 120]);
+        assert_eq!(&accepted[..240], &[-1; 240]);
+        assert_eq!(&accepted[240..], &[-2; 240]);
+        assert!(src.pending.lock().samples.is_empty());
 
-        let output = capture_samples(&src, &[2; 360]);
-        assert_eq!(output[..120], [-1; 120]);
-        assert_eq!(output[120..], [-2; 360]);
+        assert!(capture_samples(&src, &[2; 360]).is_empty());
+        assert_eq!(src.pending.lock().samples, [2; 360]);
+        assert_eq!(capture_samples(&src, &[2; 120]), [-2; 480]);
         assert!(src.pending.lock().samples.is_empty());
     }
 
