@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use cxx::SharedPtr;
 use parking_lot::Mutex;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Mutex as AsyncMutex};
 use webrtc_sys::audio_track as sys_at;
 
 use crate::{
@@ -62,6 +62,7 @@ pub struct NativeAudioSource {
     queue_size_samples: u32,
     processor: Arc<ProcessorCell<AudioProcessorSlot>>,
     pending: Arc<Mutex<Pending>>,
+    buffered_capture: Arc<AsyncMutex<()>>,
 }
 
 impl NativeAudioSource {
@@ -107,6 +108,7 @@ impl NativeAudioSource {
             queue_size_samples,
             processor: Arc::new(ProcessorCell::new()),
             pending: Arc::default(),
+            buffered_capture: Arc::default(),
         }
     }
 
@@ -159,28 +161,19 @@ impl NativeAudioSource {
         self.set_processor(None);
     }
 
-    /// Runs the attached processor over `input` in 10 ms blocks.
-    ///
-    /// Returns the samples to deliver, or `None` to deliver `input` as is. Samples that do not
-    /// fill a block are kept for the next call, so the result can be shorter than `input`, or
-    /// empty. Once no processor is attached, kept samples are delivered ahead of `input`.
-    fn maybe_process(&self, input: &[i16]) -> Option<Vec<i16>> {
+    /// Returns the samples to submit and the raw trailing partial block, if any.
+    /// Returns `None` when the input can be submitted unchanged.
+    fn maybe_process(&self, mut samples: Vec<i16>, input: &[i16]) -> Option<(Vec<i16>, Vec<i16>)> {
         let format = (self.sample_rate, self.num_channels);
         let block_len = ((self.sample_rate / 100) * self.num_channels) as usize;
 
-        // Concurrent captures must not interleave their blocks. `pending` itself is not locked
-        // while the processor runs, as the processor may call `clear_buffer`.
         let _hold = self.processor.hold();
-        let (mut samples, clears) = {
-            let mut pending = self.pending.lock();
-            (std::mem::take(&mut pending.samples), pending.clears)
-        };
         if block_len == 0 || !self.processor.is_ready() {
             if samples.is_empty() {
                 return None;
             }
             samples.extend_from_slice(input);
-            return Some(samples);
+            return Some((samples, Vec::new()));
         }
 
         samples.extend_from_slice(input);
@@ -201,11 +194,55 @@ impl NativeAudioSource {
                 }
             });
         }
-        let mut pending = self.pending.lock();
-        if pending.clears == clears {
-            pending.samples = rest;
+        Some((samples, rest))
+    }
+
+    /// Stages partial samples until native accepts the blocks that consume or precede them.
+    async fn capture_buffered(
+        &self,
+        input: &[i16],
+        mut submit: impl FnMut(&[i16]) -> Result<oneshot::Receiver<()>, RtcError>,
+    ) -> Result<(), RtcError> {
+        // Serialize preparation through the final submission so another capture cannot
+        // consume an uncommitted tail. The final completion wait can overlap other captures.
+        let capture = self.buffered_capture.lock().await;
+        let (prefix, clears) = {
+            let pending = self.pending.lock();
+            (pending.samples.clone(), pending.clears)
+        };
+        let (processed, rest) = match self.maybe_process(prefix, input) {
+            Some((samples, rest)) => (Some(samples), rest),
+            None => (None, Vec::new()),
+        };
+
+        let chunks = processed.as_deref().unwrap_or(input).chunks(self.queue_size_samples as usize);
+        let mut completion: Option<oneshot::Receiver<()>> = None;
+        for (index, chunk) in chunks.enumerate() {
+            if let Some(rx) = completion.take() {
+                let _ = rx.await;
+            }
+            completion = Some(submit(chunk)?);
+            // The previously accepted prefix is shorter than one chunk and has now been
+            // submitted. Do not restore it if a later chunk fails.
+            if index == 0 {
+                let mut pending = self.pending.lock();
+                if pending.clears == clears {
+                    pending.samples.clear();
+                }
+            }
         }
-        Some(samples)
+
+        {
+            let mut pending = self.pending.lock();
+            if pending.clears == clears {
+                pending.samples = rest;
+            }
+        }
+        drop(capture);
+        if let Some(rx) = completion {
+            let _ = rx.await;
+        }
+        Ok(())
     }
 
     pub async fn capture_frame(&self, frame: &AudioFrame<'_>) -> Result<(), RtcError> {
@@ -237,8 +274,9 @@ impl NativeAudioSource {
                 });
             }
 
-            let processed = self.maybe_process(frame.data.as_ref());
-            let data_slice: &[i16] = processed.as_deref().unwrap_or_else(|| frame.data.as_ref());
+            let processed = self.maybe_process(Vec::new(), frame.data.as_ref());
+            let data_slice =
+                processed.as_ref().map_or(frame.data.as_ref(), |(samples, _)| samples.as_slice());
 
             // Define a no-op callback for fast path (queue_size_ms=0)
             // This is safer than passing null, which can cause UB in release mode optimizations
@@ -268,24 +306,19 @@ impl NativeAudioSource {
             return Ok(());
         }
 
-        // Buffered path.
-        let processed = self.maybe_process(frame.data.as_ref());
-        let data_slice: &[i16] = processed.as_deref().unwrap_or_else(|| frame.data.as_ref());
-
         extern "C" fn lk_audio_source_complete(userdata: *const sys_at::SourceContext) {
             let tx = unsafe { Box::from_raw(userdata as *mut oneshot::Sender<()>) };
             let _ = tx.send(());
         }
 
-        // iterate over chunks of self._queue_size_samples
-        for chunk in data_slice.chunks(self.queue_size_samples as usize) {
+        self.capture_buffered(frame.data.as_ref(), |chunk| {
             let nb_frames = chunk.len() / self.num_channels as usize;
             let (tx, rx) = oneshot::channel::<()>();
             let ctx = Box::new(tx);
             let ctx_ptr = Box::into_raw(ctx) as *const sys_at::SourceContext;
 
             unsafe {
-                // In the fast path, C++ never store / invoke on_complete / ctx.
+                // On rejection native neither retains the context nor runs the callback.
                 if !self.sys_handle.capture_frame(
                     chunk,
                     self.sample_rate,
@@ -294,6 +327,7 @@ impl NativeAudioSource {
                     ctx_ptr,
                     sys_at::CompleteCallback(lk_audio_source_complete),
                 ) {
+                    drop(Box::from_raw(ctx_ptr as *mut oneshot::Sender<()>));
                     return Err(RtcError {
                         error_type: RtcErrorType::InvalidState,
                         message: "failed to capture frame".to_owned(),
@@ -301,10 +335,9 @@ impl NativeAudioSource {
                 }
             }
 
-            let _ = rx.await;
-        }
-
-        Ok(())
+            Ok(rx)
+        })
+        .await
     }
 }
 
@@ -342,11 +375,12 @@ mod tests {
     };
 
     use parking_lot::Mutex;
+    use tokio::sync::oneshot;
 
     use super::NativeAudioSource;
     use crate::{
         audio_frame::AudioFrame, audio_processor::AudioTrackProcessor,
-        audio_source::AudioSourceOptions,
+        audio_source::AudioSourceOptions, RtcError, RtcErrorType,
     };
 
     /// A buffering source is drained by a task that runs every 10 ms on a queue of its own.
@@ -375,6 +409,91 @@ mod tests {
             std::thread::sleep(Duration::from_micros(round * 37 % 10_000));
             drop(source);
         }
+    }
+
+    /// Runs a buffered capture with an immediately accepting native submitter.
+    fn capture_samples(source: &NativeAudioSource, input: &[i16]) -> Vec<i16> {
+        let mut output = Vec::new();
+        let result = pin!(source.capture_buffered(input, |chunk| {
+            output.extend_from_slice(chunk);
+            let (tx, rx) = oneshot::channel();
+            tx.send(()).unwrap();
+            Ok(rx)
+        }))
+        .poll(&mut Context::from_waker(Waker::noop()));
+        assert!(matches!(result, Poll::Ready(Ok(()))));
+        output
+    }
+
+    /// Simulates native rejecting a submission while another capture waits for completion.
+    #[test]
+    fn rejected_capture_keeps_only_the_accepted_raw_prefix() {
+        for clear_on_rejection in [false, true] {
+            let src = NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 10);
+            src.set_processor(Some(Box::new(Negate { blocks: Arc::default(), remove_from: None })));
+
+            let (complete, rx) = oneshot::channel();
+            let mut rx = Some(rx);
+            let mut first = pin!(src.capture_buffered(&[9; 480], |_| Ok(rx.take().unwrap())));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(first.as_mut().poll(&mut cx).is_pending());
+            assert!(capture_samples(&src, &[1; 240]).is_empty());
+
+            let failed = pin!(src.capture_buffered(&[2; 360], |chunk| {
+                assert_eq!(chunk[..240], [-1; 240]);
+                assert_eq!(chunk[240..], [-2; 240]);
+                if clear_on_rejection {
+                    src.clear_buffer();
+                }
+                Err(RtcError {
+                    error_type: RtcErrorType::InvalidState,
+                    message: "native rejected the capture".to_owned(),
+                })
+            }))
+            .poll(&mut cx);
+            assert!(matches!(failed, Poll::Ready(Err(_))));
+            complete.send(()).unwrap();
+            assert!(matches!(first.poll(&mut cx), Poll::Ready(Ok(()))));
+
+            let output = capture_samples(&src, &[3; 480]);
+            if clear_on_rejection {
+                assert_eq!(output, [-3; 480]);
+                assert!(src.pending.lock().samples.is_empty());
+            } else {
+                assert_eq!(output[..240], [-1; 240]);
+                assert_eq!(output[240..], [-3; 240]);
+                assert_eq!(src.pending.lock().samples, [3; 240]);
+            }
+        }
+    }
+
+    /// A rejection after the first submission cannot replay the already submitted prefix.
+    #[test]
+    fn rejected_later_chunk_does_not_replay_the_prefix_or_keep_the_tail() {
+        let src = NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 10);
+        src.set_processor(Some(Box::new(Negate { blocks: Arc::default(), remove_from: None })));
+        assert!(capture_samples(&src, &[1; 240]).is_empty());
+
+        let mut submissions = 0;
+        let result = pin!(src.capture_buffered(&[2; 960], |chunk| {
+            submissions += 1;
+            if submissions == 1 {
+                assert_eq!(chunk[..240], [-1; 240]);
+                let (tx, rx) = oneshot::channel();
+                tx.send(()).unwrap();
+                Ok(rx)
+            } else {
+                Err(RtcError {
+                    error_type: RtcErrorType::InvalidState,
+                    message: "native rejected the capture".to_owned(),
+                })
+            }
+        }))
+        .poll(&mut Context::from_waker(Waker::noop()));
+        assert!(matches!(result, Poll::Ready(Err(_))));
+        assert_eq!(submissions, 2);
+        assert_eq!(capture_samples(&src, &[3; 480]), [-3; 480]);
+        assert!(src.pending.lock().samples.is_empty());
     }
 
     #[test]
@@ -407,7 +526,7 @@ mod tests {
         })));
 
         let input = vec![16384i16; 960]; // 20 ms = 2 x 10 ms chunks
-        let out = src.maybe_process(&input).expect("processor should run");
+        let out = capture_samples(&src, &input);
         assert_eq!(out.len(), 960);
         assert_eq!(calls.load(Ordering::Relaxed), 2);
         assert!((out[0] - 8192).abs() <= 1, "got {}", out[0]);
@@ -444,7 +563,7 @@ mod tests {
         let mut rest = input.as_slice();
         for len in [240, 240, 720, 1_440] {
             let (frame, tail) = rest.split_at(len);
-            output.extend(src.maybe_process(frame).unwrap());
+            output.extend(capture_samples(&src, frame));
             rest = tail;
         }
         let expected: Vec<i16> = input[..2_400].iter().map(|s| -s).collect();
@@ -453,10 +572,10 @@ mod tests {
 
         // Without a processor, the kept samples go out first and nothing is held back.
         src.clear_processor();
-        let output = src.maybe_process(&[7; 240]).unwrap();
+        let output = capture_samples(&src, &[7; 240]);
         assert_eq!(output[..240], input[2_400..]);
         assert_eq!(output[240..], [7; 240]);
-        assert!(src.maybe_process(&[7; 240]).is_none());
+        assert_eq!(capture_samples(&src, &[7; 240]), [7; 240]);
     }
 
     #[test]
@@ -465,9 +584,9 @@ mod tests {
         let src = NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 100);
         src.set_processor(Some(Box::new(Negate { blocks, remove_from: None })));
 
-        assert!(src.maybe_process(&[1; 240]).unwrap().is_empty());
+        assert!(capture_samples(&src, &[1; 240]).is_empty());
         src.clear_buffer();
-        assert_eq!(src.maybe_process(&[2; 480]).unwrap(), [-2; 480]);
+        assert_eq!(capture_samples(&src, &[2; 480]), [-2; 480]);
     }
 
     #[test]
@@ -483,10 +602,10 @@ mod tests {
         let src = Arc::new(NativeAudioSource::new(AudioSourceOptions::default(), 48_000, 1, 100));
         src.set_processor(Some(Box::new(Clear(Arc::downgrade(&src)))));
 
-        assert_eq!(src.maybe_process(&[1; 720]).unwrap(), [1; 480]);
+        assert_eq!(capture_samples(&src, &[1; 720]), [1; 480]);
         // The 240 samples left over from the first call are gone.
-        assert!(src.maybe_process(&[2; 240]).unwrap().is_empty());
-        assert_eq!(src.maybe_process(&[2; 240]).unwrap(), [2; 480]);
+        assert!(capture_samples(&src, &[2; 240]).is_empty());
+        assert_eq!(capture_samples(&src, &[2; 240]), [2; 480]);
     }
 
     #[tokio::test]
@@ -517,10 +636,10 @@ mod tests {
         })));
 
         // The block it was removed in is still processed, the next one is not.
-        let output = src.maybe_process(&[1; 960]).unwrap();
+        let output = capture_samples(&src, &[1; 960]);
         assert_eq!(output[..480], [-1; 480]);
         assert_eq!(output[480..], [1; 480]);
         assert_eq!(*blocks.lock(), [480]);
-        assert!(src.maybe_process(&[1; 480]).is_none());
+        assert_eq!(capture_samples(&src, &[1; 480]), [1; 480]);
     }
 }
