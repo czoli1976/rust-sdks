@@ -102,7 +102,7 @@ class SvtAv2Encoder final : public webrtc::VideoEncoder {
     next_pts_ = 0;
     paused_ = rate_changed_ = framerate_changed_ = false;
     receive_failed_ = false;
-    nv12_input_supported_.store(true, std::memory_order_relaxed);
+    nv12_input_supported_.store(true);
 #ifdef SVT_BUFFERFLAG_INPUT_NV12
     nv12_logged_ = false;
 #endif
@@ -160,7 +160,7 @@ class SvtAv2Encoder final : public webrtc::VideoEncoder {
     webrtc::scoped_refptr<webrtc::I420BufferInterface> i420_buffer;
 #ifdef SVT_BUFFERFLAG_INPUT_NV12
     bool using_nv12 = false;
-    if (nv12_input_supported_.load(std::memory_order_relaxed)) {
+    if (nv12_input_supported_.load()) {
       if (raw_buffer->type() == webrtc::VideoFrameBuffer::Type::kNative) {
         webrtc::VideoFrameBuffer::Type preferred_types[] = {
             webrtc::VideoFrameBuffer::Type::kNV12,
@@ -254,7 +254,7 @@ class SvtAv2Encoder final : public webrtc::VideoEncoder {
       if (error == SVT_ErrorNone) {
         RTC_LOG(LS_WARNING)
             << "SVT-AV2 runtime rejected NV12 input; falling back to planar I420";
-        nv12_input_supported_.store(false, std::memory_order_relaxed);
+        nv12_input_supported_.store(false);
       }
     } else if (using_nv12 && error == SVT_ErrorNone && !nv12_logged_) {
       RTC_LOG(LS_INFO) << "SVT-AV2 using direct NV12 input";
@@ -304,7 +304,7 @@ class SvtAv2Encoder final : public webrtc::VideoEncoder {
     info.is_hardware_accelerated = false;
     info.supports_simulcast = false;
 #ifdef SVT_BUFFERFLAG_INPUT_NV12
-    if (nv12_input_supported_.load(std::memory_order_relaxed)) {
+    if (nv12_input_supported_.load()) {
       info.preferred_pixel_formats = {webrtc::VideoFrameBuffer::Type::kNV12,
                                       webrtc::VideoFrameBuffer::Type::kI420};
     } else {
