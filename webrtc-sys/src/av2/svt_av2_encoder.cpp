@@ -88,6 +88,8 @@ class SvtAv2Encoder final : public webrtc::VideoEncoder {
     config.target_bit_rate = bitrate_bps_;
     config.intra_period_length = -1;  // key frames only on request
     config.rtc = true;
+    // This bounds the target, not output bytes; keep WebRTC's dropper enabled.
+    config.max_intra_bitrate_pct = 300;
     if (svt_av2_enc_set_parameter(encoder_, &config) != SVT_ErrorNone ||
         svt_av2_enc_init(encoder_) != SVT_ErrorNone) {
       RTC_LOG(LS_ERROR) << "SVT-AV2 rejected " << width_ << "x" << height_;
@@ -101,6 +103,8 @@ class SvtAv2Encoder final : public webrtc::VideoEncoder {
                      << bitrate_bps_ / 1000 << " kbps";
     next_pts_ = 0;
     paused_ = rate_changed_ = framerate_changed_ = false;
+    key_frame_due_ = true;
+    drop_next_frame_ = false;
     receive_failed_ = false;
     nv12_input_supported_.store(true);
 #ifdef SVT_BUFFERFLAG_INPUT_NV12
@@ -134,17 +138,26 @@ class SvtAv2Encoder final : public webrtc::VideoEncoder {
       key_frame_due_ = true;
     }
     if (paused_) {
+      drop_next_frame_ = false;
+      NotifyDropped(frame.rtp_timestamp());
+      return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
+    }
+    if (drop_next_frame_.exchange(false)) {
+      NotifyDropped(frame.rtp_timestamp());
       return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
     }
     if (static_cast<uint32_t>(frame.width()) != width_ ||
         static_cast<uint32_t>(frame.height()) != height_) {
       return WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
     }
+    bool full;
     {
       webrtc::MutexLock lock(&frames_mutex_);
-      if (frames_.size() >= kMaxFramesInEncoder) {
-        return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
-      }
+      full = frames_.size() >= kMaxFramesInEncoder;
+    }
+    if (full) {
+      NotifyDropped(frame.rtp_timestamp());
+      return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
     }
     webrtc::scoped_refptr<webrtc::VideoFrameBuffer> raw_buffer =
         frame.video_frame_buffer();
@@ -299,7 +312,8 @@ class SvtAv2Encoder final : public webrtc::VideoEncoder {
     // The quantizer index goes to 255, so the picture would shrink for no
     // reason. Without a trusted QP it uses resolution_bitrate_limits instead.
     info.is_qp_trusted = false;
-    info.has_trusted_rate_controller = true;
+    // The experimental controller still needs WebRTC's input-drop protection.
+    info.has_trusted_rate_controller = false;
     info.supports_native_handle = false;
     info.is_hardware_accelerated = false;
     info.supports_simulcast = false;
@@ -345,6 +359,14 @@ class SvtAv2Encoder final : public webrtc::VideoEncoder {
     webrtc::VideoRotation rotation;
     std::optional<webrtc::ColorSpace> color_space;
   };
+
+  // Report an input omitted before SVT can use it as a reference.
+  void NotifyDropped(uint32_t timestamp) {
+    webrtc::MutexLock lock(&callback_mutex_);
+    if (callback_) {
+      callback_->OnFrameDropped(timestamp, 0, true);
+    }
+  }
 
   void StopEncoder() {
     if (!encoder_) {
@@ -423,7 +445,10 @@ class SvtAv2Encoder final : public webrtc::VideoEncoder {
 
     webrtc::MutexLock lock(&callback_mutex_);
     if (callback_) {
-      callback_->OnEncodedImage(image, &codec_info);
+      const auto result = callback_->OnEncodedImage(image, &codec_info);
+      if (result.drop_next_frame) {
+        drop_next_frame_ = true;
+      }
     }
   }
 
@@ -431,6 +456,7 @@ class SvtAv2Encoder final : public webrtc::VideoEncoder {
   std::thread receiver_;
   std::atomic<bool> receive_failed_{false};
   std::atomic<bool> nv12_input_supported_{true};
+  std::atomic<bool> drop_next_frame_{false};
   uint32_t width_ = 0;
   uint32_t height_ = 0;
   uint32_t framerate_ = 0;
